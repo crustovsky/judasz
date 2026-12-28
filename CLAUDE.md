@@ -22,7 +22,7 @@ docker compose up -d --build
 docker compose logs -f      # first start: shows the tailnet login link
 ```
 
-- First start: put a `TS_AUTHKEY` in `.env`, or open the login link from the logs. Remove the key afterwards. The identity is kept in the `state` volume.
+- First start: open the login link from the logs and approve the device. No auth key is involved. The identity is kept in the `state` volume.
 - The image is built locally, so image updaters skip it. Update with `git pull && docker compose up -d --build`.
 
 ## Develop
@@ -89,17 +89,16 @@ All in `.env`, which Compose loads. Commit only `.env.example`, with placeholder
 | `PAGE_URL` | Optional. Link included in alerts. Default: the app's own tailnet address |
 | `TG_TOKEN`, `TG_CHAT` | Optional. Telegram bot and chat. Without them snapshots only appear on the page |
 | `TZ` | Time zone for the time in alerts |
-| `TS_AUTHKEY` | Needed only for the first `tsnet` login |
 | `LISTEN` | Development only. Serve plain HTTP on this loopback address instead of joining the tailnet. Anything but loopback is refused |
 
 Compose expands `$` in unquoted values. Values with special characters go in single quotes.
 
 ## Finding the camera
 
-- Without an address in `CAM_HOST`, scan the shared networks on port 80 at start. Skip anything larger than a /22 and IPv6.
+- Without an address in `CAM_HOST`, scan the shared networks on port 80 at start. Only private IPv4 ranges from /22 to /30: the tailnet's route list also holds single tailnet addresses and exit routes, which must not be scanned.
 - Send the password only to hosts that first answer an API request without login the way a Reolink does (a JSON array with a `code`). Never to every web server found.
 - The camera is the host where `GetDevInfo` succeeds with the login. With several, use the first and log them all.
-- Nothing found: retry every 30 s. The page is not served until the camera is found.
+- Nothing found: retry every 30 s, asking the tailnet for its shared networks each time. Meanwhile the page says what it is waiting for.
 - If a found camera stops answering for 5 minutes, search again. If it has a new address, exit and let Docker restart the container, because go2rtc's config holds the old one.
 
 ## Camera API
@@ -171,7 +170,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 
 Update this list as each one is confirmed:
 
-- [ ] First `tsnet` login, HTTPS certificate, and the page at `https://judasz.<tailnet>.ts.net`
+- [x] First `tsnet` login by link, HTTPS certificate, the page at `https://judasz.<tailnet>.ts.net`, in the container
 - [ ] The camera's LAN is shared with the tailnet and reachable from the Docker host
 - [ ] Finding the camera: a real Reolink answers a request without login as the search expects
 - [ ] HTTP-FLV stream plays, with sound

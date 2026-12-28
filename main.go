@@ -15,6 +15,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -48,7 +49,7 @@ func (r redactor) Write(p []byte) (int, error) {
 func main() {
 	env := os.Getenv
 	log.SetFlags(0) // `docker compose logs -t` adds the time
-	log.SetOutput(newRedactor(os.Stderr, env("CAM_PASS"), env("TG_TOKEN"), env("TS_AUTHKEY")))
+	log.SetOutput(newRedactor(os.Stderr, env("CAM_PASS"), env("TG_TOKEN")))
 	if err := run(env); err != nil {
 		log.Fatal("judasz: ", err)
 	}
@@ -75,7 +76,9 @@ func run(env func(string) string) error {
 	var (
 		listener net.Listener
 		err      error
-		search   []netip.Prefix // where to look for the camera
+		// Where to look for the camera. Asked again on every search: a
+		// route may be approved while we wait.
+		networks = func() []netip.Prefix { return nil }
 	)
 	pageURL := env("PAGE_URL")
 	if addr := env("LISTEN"); addr != "" {
@@ -108,25 +111,56 @@ func run(env func(string) string) error {
 			}
 		}
 		// The LANs that subnet routers share with the tailnet.
-		if lc, err := ts.LocalClient(); err == nil {
-			if st, err := lc.Status(ctx); err == nil {
-				for _, peer := range st.Peer {
-					if peer.PrimaryRoutes != nil {
-						search = append(search, peer.PrimaryRoutes.AsSlice()...)
+		networks = func() (shared []netip.Prefix) {
+			lc, err := ts.LocalClient()
+			if err != nil {
+				return nil
+			}
+			st, err := lc.Status(ctx)
+			if err != nil {
+				return nil
+			}
+			for _, peer := range st.Peer {
+				if peer.PrimaryRoutes == nil {
+					continue
+				}
+				// Home LANs only. The list also holds single tailnet
+				// addresses and exit routes, which are not ours to scan.
+				for _, p := range peer.PrimaryRoutes.All() {
+					if p.Addr().IsPrivate() && p.Bits() >= 22 && p.Bits() <= 30 {
+						shared = append(shared, p)
 					}
 				}
 			}
+			return shared
 		}
 	}
+
+	// Serve from the start. Until the camera is known, the page says so.
+	var status atomic.Value
+	status.Store("Judasz is starting.")
+	var site atomic.Pointer[http.Handler]
+	waiting := http.Handler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Refresh", "10")
+		http.Error(w, status.Load().(string), http.StatusServiceUnavailable)
+	}))
+	site.Store(&waiting)
+	srv := &http.Server{
+		Handler:           http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { (*site.Load()).ServeHTTP(w, r) }),
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+	failed := make(chan error, 1)
+	go func() { failed <- srv.Serve(listener) }()
+	defer srv.Close()
 
 	// CAM_HOST may be the camera's address, a network to search such as
 	// 192.168.1.0/24, or empty to search the networks found above.
 	camHost := env("CAM_HOST")
 	if p, err := netip.ParsePrefix(camHost); err == nil {
-		camHost, search = "", []netip.Prefix{p}
+		camHost, networks = "", func() []netip.Prefix { return []netip.Prefix{p} }
 	}
 	find := func() string {
-		found := findCameras(ctx, search, "80", env("CAM_USER"), env("CAM_PASS"))
+		found := findCameras(ctx, networks(), "80", env("CAM_USER"), env("CAM_PASS"))
 		if len(found) > 1 {
 			log.Printf("several cameras accept this login, using the first: %v", found)
 		}
@@ -134,16 +168,20 @@ func run(env func(string) string) error {
 	}
 	searched := camHost == ""
 	for searched && camHost == "" {
-		if len(search) == 0 {
-			return errors.New("CAM_HOST is not set and the tailnet shares no network to search")
-		}
 		if camHost = find(); camHost != "" {
 			log.Printf("found the camera at %s", camHost)
 			break
 		}
-		log.Printf("no camera accepts the login in %v, trying again in 30 s. Is it on, with HTTP enabled?", search)
+		msg := fmt.Sprintf("Looking for the camera. No host in %v accepts the camera login. "+
+			"Is the camera on, with HTTP enabled, and its network shared with the tailnet?", networks())
+		if msg != status.Load() {
+			log.Print(msg)
+		}
+		status.Store(msg)
 		select {
 		case <-time.After(30 * time.Second):
+		case err := <-failed:
+			return err
 		case <-ctx.Done():
 			return nil
 		}
@@ -191,12 +229,8 @@ func run(env func(string) string) error {
 		}
 	}()
 
-	srv := &http.Server{
-		Handler:           newHandler(m, w, liveProxy(go2rtcAddr), len(streams) > 1),
-		ReadHeaderTimeout: 10 * time.Second,
-	}
-	failed := make(chan error, 1)
-	go func() { failed <- srv.Serve(listener) }()
+	ready := newHandler(m, w, liveProxy(go2rtcAddr), len(streams) > 1)
+	site.Store(&ready)
 
 	select {
 	case <-ctx.Done():
