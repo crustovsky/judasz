@@ -40,6 +40,7 @@ JUDASZ_DEMO=127.0.0.1:8099 go test -run TestDemo -timeout 0   # the page, with a
 | `ptz.go` | movement and the guaranteed stop |
 | `motion.go` | polling, alerts, snapshots, Telegram |
 | `go2rtc.go` | the go2rtc child and the `/live/` proxy |
+| `discover.go` | finding the camera without its address |
 | `web.go`, `static/` | HTTP handlers and the page |
 | `Dockerfile`, `compose.yaml` | the image and how it runs |
 
@@ -65,6 +66,7 @@ Docker host -> container (this app) -> tailnet -> phone, desktop
 - The container uses Docker's default bridge network. Its traffic to the camera is routed by the host over that subnet route. Both the app and go2rtc use this path, not `tsnet`.
 - `tsnet` is only how browsers reach the page. It needs no ports, TUN device or privileges.
 - Nothing may depend on where the host is or on its LAN IP.
+- The router at the camera must advertise the camera's LAN, and the route must be approved in the Tailscale admin console. A router that is merely on the tailnet shares nothing. The LAN's range must differ from the Docker host's own LAN, or the route hijacks the host's local traffic.
 - The router at the camera has a weak CPU. Pull video only while someone is watching.
 
 ## Hard rules
@@ -81,7 +83,7 @@ All in `.env`, which Compose loads. Commit only `.env.example`, with placeholder
 
 | Variable | Meaning |
 |---|---|
-| `CAM_HOST` | Camera IP, optionally with port |
+| `CAM_HOST` | Optional. Empty: search the networks that subnet routers share with the tailnet. A network such as `192.168.1.0/24`: search it. An address: use it as is |
 | `CAM_USER`, `CAM_PASS` | Camera login |
 | `STREAM_URL` | Optional. Replaces both default streams (HD and SD), password URL-encoded |
 | `PAGE_URL` | Optional. Link included in alerts. Default: the app's own tailnet address |
@@ -91,6 +93,14 @@ All in `.env`, which Compose loads. Commit only `.env.example`, with placeholder
 | `LISTEN` | Development only. Serve plain HTTP on this loopback address instead of joining the tailnet. Anything but loopback is refused |
 
 Compose expands `$` in unquoted values. Values with special characters go in single quotes.
+
+## Finding the camera
+
+- Without an address in `CAM_HOST`, scan the shared networks on port 80 at start. Skip anything larger than a /22 and IPv6.
+- Send the password only to hosts that first answer an API request without login the way a Reolink does (a JSON array with a `code`). Never to every web server found.
+- The camera is the host where `GetDevInfo` succeeds with the login. With several, use the first and log them all.
+- Nothing found: retry every 30 s. The page is not served until the camera is found.
+- If a found camera stops answering for 5 minutes, search again. If it has a new address, exit and let Docker restart the container, because go2rtc's config holds the old one.
 
 ## Camera API
 
@@ -162,6 +172,8 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 Update this list as each one is confirmed:
 
 - [ ] First `tsnet` login, HTTPS certificate, and the page at `https://judasz.<tailnet>.ts.net`
+- [ ] The camera's LAN is shared with the tailnet and reachable from the Docker host
+- [ ] Finding the camera: a real Reolink answers a request without login as the search expects
 - [ ] HTTP-FLV stream plays, with sound
 - [ ] PTZ and zoom commands, and that zoom speed 32 is usable when held
 - [ ] `GetMdState` and `Snap`

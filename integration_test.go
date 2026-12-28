@@ -14,13 +14,16 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/exec"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -83,11 +86,13 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				Speed   int
 			}
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || body[0].Param.Channel == nil {
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo") {
 			io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
 			return
 		}
 		switch body[0].Cmd {
+		case "GetDevInfo":
+			io.WriteString(w, `[{"cmd":"GetDevInfo","code":0,"value":{"DevInfo":{"model":"E1 Zoom"}}}]`)
 		case "PtzCtrl":
 			f.ops = append(f.ops, body[0].Param.Op)
 			io.WriteString(w, `[{"cmd":"PtzCtrl","code":0,"value":{"rspCode":200}}]`)
@@ -369,6 +374,31 @@ func TestIntegration(t *testing.T) {
 				t.Fatalf("no error from %q", host)
 			}
 			noSecrets(t, "camera error", fmt.Sprint(err1, err2, err3))
+		}
+	})
+
+	t.Run("camera is found without its address", func(t *testing.T) {
+		// A web server that is not a camera must never be sent the password.
+		var leaked atomic.Bool
+		other, _ := net.Listen("tcp", "127.0.0.2:0")
+		defer other.Close()
+		go http.Serve(other, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.URL.Query().Has("password") {
+				leaked.Store(true)
+			}
+			io.WriteString(w, "<html>a router</html>")
+		}))
+		_, port, _ := net.SplitHostPort(cam.host)
+		lan := []netip.Prefix{netip.MustParsePrefix("127.0.0.1/29"), netip.MustParsePrefix("0.0.0.0/0"), netip.MustParsePrefix("fd7a::/48")}
+		if found := findCameras(ctx, lan, port, "admin", testPass); !slices.Equal(found, []string{cam.host}) {
+			t.Errorf("found %v, want [%s]", found, cam.host)
+		}
+		if found := findCameras(ctx, lan, port, "admin", "wrong"); len(found) != 0 {
+			t.Errorf("found %v with a wrong password", found)
+		}
+		_, otherPort, _ := net.SplitHostPort(other.Addr().String())
+		if found := findCameras(ctx, lan, otherPort, "admin", testPass); len(found) != 0 || leaked.Load() {
+			t.Errorf("found %v on a plain web server, password sent: %v", found, leaked.Load())
 		}
 	})
 

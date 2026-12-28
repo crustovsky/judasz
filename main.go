@@ -4,10 +4,12 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
 	"os"
 	"os/signal"
@@ -53,8 +55,8 @@ func main() {
 }
 
 func run(env func(string) string) error {
-	if env("CAM_HOST") == "" || env("CAM_USER") == "" || env("CAM_PASS") == "" {
-		return errors.New("CAM_HOST, CAM_USER and CAM_PASS must be set")
+	if env("CAM_USER") == "" || env("CAM_PASS") == "" {
+		return errors.New("CAM_USER and CAM_PASS must be set")
 	}
 	stateDir := env("STATE_DIRECTORY") // set in the Dockerfile
 	if stateDir == "" {
@@ -67,19 +69,14 @@ func run(env func(string) string) error {
 	ctx, cancel := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer cancel()
 
-	cam := newCamera(env("CAM_HOST"), env("CAM_USER"), env("CAM_PASS"))
-	streams := map[string]string{"cam": cam.streamURL("main"), "cam_sub": cam.streamURL("sub")}
-	if u := env("STREAM_URL"); u != "" {
-		streams = map[string]string{"cam": u}
-	}
-	go2rtcAddr, go2rtcExit, err := startGo2rtc(ctx, stateDir, streams)
-	if err != nil {
-		return err
-	}
-
 	// Join the tailnet before anything else: the page's own address is the
-	// default link in alerts.
-	var listener net.Listener
+	// default link in alerts, and the tailnet knows where to look for the
+	// camera.
+	var (
+		listener net.Listener
+		err      error
+		search   []netip.Prefix // where to look for the camera
+	)
 	pageURL := env("PAGE_URL")
 	if addr := env("LISTEN"); addr != "" {
 		// Development, or behind `tailscale serve`: plain HTTP on loopback.
@@ -110,6 +107,56 @@ func run(env func(string) string) error {
 				go http.Serve(plain, http.RedirectHandler("https://"+domains[0], http.StatusFound))
 			}
 		}
+		// The LANs that subnet routers share with the tailnet.
+		if lc, err := ts.LocalClient(); err == nil {
+			if st, err := lc.Status(ctx); err == nil {
+				for _, peer := range st.Peer {
+					if peer.PrimaryRoutes != nil {
+						search = append(search, peer.PrimaryRoutes.AsSlice()...)
+					}
+				}
+			}
+		}
+	}
+
+	// CAM_HOST may be the camera's address, a network to search such as
+	// 192.168.1.0/24, or empty to search the networks found above.
+	camHost := env("CAM_HOST")
+	if p, err := netip.ParsePrefix(camHost); err == nil {
+		camHost, search = "", []netip.Prefix{p}
+	}
+	find := func() string {
+		found := findCameras(ctx, search, "80", env("CAM_USER"), env("CAM_PASS"))
+		if len(found) > 1 {
+			log.Printf("several cameras accept this login, using the first: %v", found)
+		}
+		return append(found, "")[0]
+	}
+	searched := camHost == ""
+	for searched && camHost == "" {
+		if len(search) == 0 {
+			return errors.New("CAM_HOST is not set and the tailnet shares no network to search")
+		}
+		if camHost = find(); camHost != "" {
+			log.Printf("found the camera at %s", camHost)
+			break
+		}
+		log.Printf("no camera accepts the login in %v, trying again in 30 s. Is it on, with HTTP enabled?", search)
+		select {
+		case <-time.After(30 * time.Second):
+		case <-ctx.Done():
+			return nil
+		}
+	}
+
+	cam := newCamera(camHost, env("CAM_USER"), env("CAM_PASS"))
+	streams := map[string]string{"cam": cam.streamURL("main"), "cam_sub": cam.streamURL("sub")}
+	if u := env("STREAM_URL"); u != "" {
+		streams = map[string]string{"cam": u}
+	}
+	go2rtcAddr, go2rtcExit, err := startGo2rtc(ctx, stateDir, streams)
+	if err != nil {
+		return err
 	}
 
 	m := newMover(cam.ptz)
@@ -123,6 +170,27 @@ func run(env func(string) string) error {
 	go func() { m.run(ctx); close(moverDone) }()
 	go w.run(ctx)
 
+	// A camera that was found by searching may get a new address from DHCP.
+	// When it stops answering, search again, and restart if it has moved.
+	moved := make(chan string, 1)
+	go func() {
+		for silent := 0; searched; {
+			select {
+			case <-time.After(time.Minute):
+			case <-ctx.Done():
+				return
+			}
+			if _, camErr := w.state(); camErr == "" {
+				silent = 0
+			} else if silent++; silent%5 == 0 {
+				if now := find(); now != "" && now != camHost {
+					moved <- now
+					return
+				}
+			}
+		}
+	}()
+
 	srv := &http.Server{
 		Handler:           newHandler(m, w, liveProxy(go2rtcAddr), len(streams) > 1),
 		ReadHeaderTimeout: 10 * time.Second,
@@ -134,6 +202,8 @@ func run(env func(string) string) error {
 	case <-ctx.Done():
 		err = nil
 	case err = <-failed:
+	case addr := <-moved:
+		err = fmt.Errorf("the camera moved to %s, restarting", addr)
 	case e := <-go2rtcExit:
 		if ctx.Err() == nil {
 			// Docker restarts the container, and go2rtc with it.
