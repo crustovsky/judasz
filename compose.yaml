@@ -1,0 +1,18 @@
+# Judasz joins the tailnet by itself, so no ports are published.
+# All settings and secrets come from .env, see .env.example.
+services:
+  judasz:
+    build: .
+    image: judasz
+    container_name: judasz
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - state:/state # tailnet identity and the extracted go2rtc
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+
+volumes:
+  state:

@@ -1,0 +1,321 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"testing/synctest"
+	"time"
+)
+
+// fakePTZ records the commands a mover sends and fails on request.
+type fakePTZ struct {
+	mu   sync.Mutex
+	ops  []string
+	fail map[string]int // op -> number of calls that still fail
+}
+
+func (f *fakePTZ) ptz(_ context.Context, op string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.ops = append(f.ops, op)
+	if f.fail[op] > 0 {
+		f.fail[op]--
+		return errors.New("camera says no")
+	}
+	return nil
+}
+
+func (f *fakePTZ) take() string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	s := strings.Join(f.ops, " ")
+	f.ops = nil
+	return s
+}
+
+// moverTest runs fn against a started mover inside a fake clock. The Stop
+// that the mover sends at startup is already consumed.
+func moverTest(t *testing.T, fail map[string]int, fn func(ctx context.Context, m *mover, cam *fakePTZ, cancel func())) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cam := &fakePTZ{fail: fail}
+		m := newMover(cam.ptz)
+		done := make(chan struct{})
+		go func() { m.run(ctx); close(done) }()
+		synctest.Wait()
+		if got := cam.take(); got != "Stop" {
+			t.Fatalf("startup sent %q, want Stop", got)
+		}
+		fn(ctx, m, cam, cancel)
+		cancel()
+		<-done
+	})
+}
+
+func expect(t *testing.T, cam *fakePTZ, want string) {
+	t.Helper()
+	synctest.Wait()
+	if got := cam.take(); got != want {
+		t.Fatalf("camera got %q, want %q", got, want)
+	}
+}
+
+func TestPTZStopsWhenRepeatsEnd(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		for range 10 { // held for 1.5 s
+			if err := m.hold(ctx, "Left", "a"); err != nil {
+				t.Fatal(err)
+			}
+			time.Sleep(150 * time.Millisecond)
+		}
+		expect(t, cam, "Left") // one command, however many repeats
+		time.Sleep(holdTimeout - 150*time.Millisecond - time.Millisecond)
+		expect(t, cam, "")
+		time.Sleep(time.Millisecond)
+		expect(t, cam, "Stop")
+	})
+}
+
+func TestPTZRelease(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		m.hold(ctx, "Up", "a")
+		m.release(ctx, "a")
+		expect(t, cam, "Up Stop")
+		// A repeat that was overtaken by its release must not restart the move.
+		m.hold(ctx, "Up", "a")
+		time.Sleep(time.Second)
+		expect(t, cam, "")
+		// A new press works.
+		m.hold(ctx, "Up", "b")
+		m.release(ctx, "b")
+		expect(t, cam, "Up Stop")
+	})
+}
+
+func TestPTZChangeOfDirectionStopsFirst(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		m.hold(ctx, "Left", "a")
+		m.hold(ctx, "ZoomInc", "b")
+		m.release(ctx, "b")
+		expect(t, cam, "Left Stop ZoomInc Stop")
+	})
+}
+
+func TestPTZStopsAfterFailedMove(t *testing.T) {
+	moverTest(t, map[string]int{"Right": 1}, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		if err := m.hold(ctx, "Right", "a"); err == nil {
+			t.Fatal("hold reported success for a failed move")
+		}
+		expect(t, cam, "Right Stop")
+	})
+}
+
+func TestPTZRetriesStopUntilConfirmed(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		m.hold(ctx, "Down", "a")
+		cam.mu.Lock()
+		cam.fail = map[string]int{"Stop": 3}
+		cam.mu.Unlock()
+		go m.release(ctx, "a")
+		time.Sleep(10 * time.Second)
+		expect(t, cam, "Down Stop Stop Stop Stop")
+		if m.busy.Load() {
+			t.Fatal("still busy after a confirmed stop")
+		}
+	})
+}
+
+func TestPTZStopsOnShutdown(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, cancel func()) {
+		m.hold(ctx, "Left", "a")
+		cancel()
+		expect(t, cam, "Left Stop")
+	})
+}
+
+func TestPTZSettling(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		time.Sleep(settleTime)
+		if m.settling() {
+			t.Fatal("settling while idle")
+		}
+		m.hold(ctx, "Left", "a")
+		m.release(ctx, "a")
+		time.Sleep(settleTime - time.Second)
+		if !m.settling() {
+			t.Fatal("not settling 9 s after a move")
+		}
+		time.Sleep(time.Second)
+		if m.settling() {
+			t.Fatal("still settling 10 s after a move")
+		}
+	})
+}
+
+// fakeAlerts is a camera and a Telegram for the watcher.
+type fakeAlerts struct {
+	mu                        sync.Mutex
+	motionOn, settling        bool
+	motionErr, snapErr, tgErr error
+	polls                     []time.Duration // since start
+	sent                      []string        // "photo@120s" or "text@120s"
+	start                     time.Time
+}
+
+func (f *fakeAlerts) since() time.Duration { return time.Since(f.start).Round(time.Second) }
+
+func (f *fakeAlerts) motion(context.Context) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.polls = append(f.polls, f.since())
+	return f.motionOn, f.motionErr
+}
+
+func (f *fakeAlerts) snap(context.Context) ([]byte, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return []byte{0xFF, 0xD8, 1}, f.snapErr
+}
+
+func (f *fakeAlerts) sendPhoto(_ context.Context, caption string, _ []byte) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.tgErr != nil {
+		return f.tgErr
+	}
+	f.sent = append(f.sent, "photo@"+f.since().String())
+	return nil
+}
+
+func (f *fakeAlerts) sendText(_ context.Context, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, "text@"+f.since().String())
+	return nil
+}
+
+func (f *fakeAlerts) set(fn func()) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	fn()
+}
+
+// watcherTest starts a watcher inside a fake clock. setup prepares the fakes
+// before the first poll, which happens at 0s.
+func watcherTest(t *testing.T, setup func(f *fakeAlerts), fn func(f *fakeAlerts, w *watcher)) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		f := &fakeAlerts{start: time.Now()}
+		w := &watcher{motion: f.motion, snap: f.snap, tg: f, pageURL: "https://judasz.example",
+			settling: func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.settling }}
+		setup(f)
+		go w.run(ctx)
+		fn(f, w)
+	})
+}
+
+func (f *fakeAlerts) expectSent(t *testing.T, want ...string) {
+	t.Helper()
+	synctest.Wait()
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if !slices.Equal(f.sent, want) {
+		t.Fatalf("sent %v, want %v", f.sent, want)
+	}
+}
+
+func TestAlertCooldown(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(5 * time.Minute)
+		f.expectSent(t, "photo@0s", "photo@2m0s", "photo@4m0s")
+		if events, _ := w.state(); len(events) != 3 || events[0].Time < events[2].Time {
+			t.Fatalf("events = %v, want 3, newest first", events)
+		}
+	})
+}
+
+func TestNoAlertWithoutMotion(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) {}, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(10 * time.Minute)
+		f.expectSent(t)
+		if n := len(f.polls); n != 301 {
+			t.Fatalf("%d polls in 10 minutes, want 301", n)
+		}
+	})
+}
+
+func TestNoAlertWhileCameraMoves(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.settling = true, true }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(61 * time.Second)
+		f.expectSent(t)
+		f.set(func() { f.settling = false })
+		time.Sleep(2 * time.Second)
+		f.expectSent(t, "photo@1m2s")
+	})
+}
+
+func TestPollBacksOffAfterError(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionErr = errors.New("down") }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(61 * time.Second)
+		synctest.Wait()
+		f.mu.Lock()
+		polls := slices.Clone(f.polls)
+		f.mu.Unlock()
+		if want := []time.Duration{0, 30 * time.Second, 60 * time.Second}; !slices.Equal(polls, want) {
+			t.Fatalf("polls at %v, want %v", polls, want)
+		}
+		if _, camErr := w.state(); camErr != "down" {
+			t.Fatalf("camera error = %q", camErr)
+		}
+	})
+}
+
+func TestAlertFallsBackToText(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.snapErr = true, errors.New("no jpeg") }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(time.Second)
+		f.expectSent(t, "text@0s")
+		if events, _ := w.state(); len(events) != 0 {
+			t.Fatal("an event without a snapshot was stored")
+		}
+		f.set(func() { f.snapErr, f.tgErr = nil, errors.New("telegram down") })
+		time.Sleep(2 * time.Minute)
+		f.expectSent(t, "text@0s", "text@2m0s")
+		if events, _ := w.state(); len(events) != 1 {
+			t.Fatal("the snapshot was not kept for the page")
+		}
+	})
+}
+
+func TestEventsAreCapped(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(time.Hour)
+		if events, _ := w.state(); len(events) != keepEvents {
+			t.Fatalf("%d events kept, want %d", len(events), keepEvents)
+		}
+	})
+}
+
+func TestRedactor(t *testing.T) {
+	const pass, token = "p&s$ {x}", "123:AAtoken"
+	var out bytes.Buffer
+	w := newRedactor(&out, pass, token, "")
+	for _, line := range []string{
+		"plain " + pass,
+		"query password=p%26s%24+%7Bx%7D&x=1",
+		"query password=p%26s%24%20%7Bx%7D&x=1",
+		"rtsp://admin:p&s$%20%7Bx%7D@10.0.0.1/",
+		"https://api.telegram.org/bot" + token + "/sendPhoto",
+	} {
+		w.Write([]byte(line + "\n"))
+	}
+	got := out.String()
+	if strings.Count(got, "[redacted]") != 5 || strings.Contains(got, "s$") || strings.Contains(got, "s%24") || strings.Contains(got, "AAtoken") {
+		t.Fatalf("not redacted:\n%s", got)
+	}
+}
