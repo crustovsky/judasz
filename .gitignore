@@ -3,3 +3,5 @@
 /state/
 .env
 *.env
+/recordings/*
+!/recordings/.gitkeep

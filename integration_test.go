@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"regexp"
 	"slices"
 	"strconv"
@@ -117,10 +118,13 @@ func (f *fakeCamera) set(fn func()) {
 	fn()
 }
 
-// fakeTelegram records what the bot API receives.
+// fakeTelegram records what the bot API receives, and hands out the button
+// presses queued with press.
 type fakeTelegram struct {
-	mu    sync.Mutex
-	calls []string // "sendPhoto chat caption photoBytes"
+	mu      sync.Mutex
+	calls   []string // "sendPhoto chat=42 text=... markup=... jpeg=true"
+	updates []string // JSON, waiting for getUpdates
+	nextID  int
 }
 
 func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -130,7 +134,33 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		io.WriteString(w, `{"ok":false,"description":"Unauthorized"}`)
 		return
 	}
-	call := method + " " + r.FormValue("chat_id") + " " + r.FormValue("caption") + r.FormValue("text")
+	// Requests come as JSON or as a form with a file.
+	params := map[string]any{}
+	if strings.HasPrefix(r.Header.Get("Content-Type"), "application/json") {
+		json.NewDecoder(r.Body).Decode(&params)
+	} else {
+		for _, key := range []string{"chat_id", "caption", "reply_markup"} {
+			params[key] = r.FormValue(key)
+		}
+	}
+	if method == "getUpdates" {
+		f.mu.Lock()
+		updates := f.updates
+		f.updates = nil
+		f.mu.Unlock()
+		if len(updates) == 0 {
+			time.Sleep(200 * time.Millisecond) // a short "long poll"
+		}
+		io.WriteString(w, `{"ok":true,"result":[`+strings.Join(updates, ",")+`]}`)
+		return
+	}
+	markup, _ := params["reply_markup"].(string)
+	if m, ok := params["reply_markup"].(map[string]any); ok {
+		b, _ := json.Marshal(m)
+		markup = string(b)
+	}
+	call := fmt.Sprintf("%s chat=%v text=%v%v%v markup=%s", method, params["chat_id"], params["caption"], params["text"], params["callback_query_id"], markup)
+	call = strings.ReplaceAll(call, "<nil>", "")
 	if file, _, err := r.FormFile("photo"); err == nil {
 		img, _ := io.ReadAll(file)
 		call += fmt.Sprintf(" jpeg=%v", bytes.HasPrefix(img, []byte{0xFF, 0xD8}))
@@ -138,7 +168,31 @@ func (f *fakeTelegram) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	f.calls = append(f.calls, call)
 	f.mu.Unlock()
-	io.WriteString(w, `{"ok":true}`)
+	io.WriteString(w, `{"ok":true,"result":true}`)
+}
+
+// press queues a press of an inline button, as Telegram would deliver it.
+func (f *fakeTelegram) press(chat int, data string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	f.updates = append(f.updates, fmt.Sprintf(`{"update_id":%d,"callback_query":{"id":"press%d","data":%q,"message":{"message_id":7,"chat":{"id":%d},`+
+		`"reply_markup":{"inline_keyboard":[[{"text":"Live","url":"https://judasz.example"}],[{"text":"Keep recording","callback_data":%q}]]}}}}`,
+		f.nextID, f.nextID, data, chat, data))
+}
+
+// called reports whether a recorded call contains all the given parts.
+func (f *fakeTelegram) called(parts ...string) bool {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return slices.ContainsFunc(f.calls, func(call string) bool {
+		for _, p := range parts {
+			if !strings.Contains(call, p) {
+				return false
+			}
+		}
+		return true
+	})
 }
 
 type syncBuffer struct {
@@ -160,7 +214,7 @@ func (s *syncBuffer) String() string {
 
 func eventually(t *testing.T, what string, cond func() bool) {
 	t.Helper()
-	for deadline := time.Now().Add(10 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
+	for deadline := time.Now().Add(20 * time.Second); time.Now().Before(deadline); time.Sleep(50 * time.Millisecond) {
 		if cond() {
 			return
 		}
@@ -205,12 +259,25 @@ func TestIntegration(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	// Two clips from long ago: cleanup must delete one and spare the kept one.
+	clipDir := t.TempDir()
+	rec, err := newRecorder(clipDir, "http://"+go2rtcAddr+"/api/stream.mp4?src=cam", 24*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const oldClip, oldKept = "2020-01-01_00-00-00.mp4", "2020-01-02_00-00-00.mp4"
+	os.WriteFile(filepath.Join(clipDir, oldClip), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(clipDir, "keep", oldKept), []byte("old"), 0o644)
+	os.WriteFile(filepath.Join(clipDir, "notes.txt"), []byte("not a clip"), 0o644)
+	go rec.cleanup(ctx)
+	go tg.listen(ctx, rec.keep)
+
 	m := newMover(cam.ptz)
 	go m.run(ctx)
-	w := &watcher{motion: cam.motion, snap: cam.snap, tg: tg, pageURL: "https://judasz.example",
+	w := &watcher{motion: cam.motion, snap: cam.snap, tg: tg, rec: rec, pageURL: "https://judasz.example",
 		settling: func() bool { return false }} // the real rule is covered by the unit tests
 	go w.run(ctx)
-	site := httptest.NewServer(newHandler(m, w, liveProxy(go2rtcAddr), true))
+	site := httptest.NewServer(newHandler(m, w, rec, liveProxy(go2rtcAddr), true))
 	defer site.Close()
 	siteHost := strings.TrimPrefix(site.URL, "http://")
 
@@ -278,7 +345,7 @@ func TestIntegration(t *testing.T) {
 			}
 		}
 		// Not through our proxy either, for other programs on this machine.
-		for _, path := range []string{"/api/config", "/api/streams", "/api/stream.mp4?src=cam"} {
+		for _, path := range []string{"/api/config", "/api/streams", "/api/frame.jpeg?src=cam"} {
 			resp, err := http.Get("http://" + go2rtcAddr + path)
 			if err != nil {
 				t.Fatal(err)
@@ -435,29 +502,143 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
-	t.Run("motion alert", func(t *testing.T) {
-		fake.set(func() { fake.motion = true })
-		defer fake.set(func() { fake.motion = false })
-		eventually(t, "telegram photo", func() bool {
-			tgFake.mu.Lock()
-			defer tgFake.mu.Unlock()
-			return len(tgFake.calls) > 0
-		})
-		call := tgFake.calls[0]
-		if !strings.HasPrefix(call, "sendPhoto 42 Motion at ") || !strings.HasSuffix(call, "\nhttps://judasz.example jpeg=true") {
-			t.Errorf("telegram got %q", call)
+	type siteState struct {
+		Events      []struct{ ID, Time int64 }
+		CameraError string
+		Sub         bool
+		Clips       []clip
+		Recording   struct {
+			Name   string
+			Manual bool
 		}
-
+	}
+	readState := func() (st siteState) {
+		t.Helper()
 		_, body := get("/api/state")
-		var state struct {
-			Events      []struct{ ID, Time int64 }
-			CameraError string
-			Sub         bool
-		}
-		if err := json.Unmarshal(body, &state); err != nil || len(state.Events) != 1 || state.CameraError != "" || !state.Sub {
+		if err := json.Unmarshal(body, &st); err != nil {
 			t.Fatalf("state = %s", body)
 		}
 		noSecrets(t, "/api/state", string(body))
+		return st
+	}
+	post := func(path, op string) int {
+		t.Helper()
+		resp, err := http.PostForm(site.URL+path, url.Values{"op": {op}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		return resp.StatusCode
+	}
+	findClip := func(name string) *clip {
+		for _, c := range readState().Clips {
+			if c.Name == name {
+				return &c
+			}
+		}
+		return nil
+	}
+
+	t.Run("motion alert and recording", func(t *testing.T) {
+		fake.set(func() { fake.motion = true })
+		defer fake.set(func() { fake.motion = false })
+		eventually(t, "telegram photo", func() bool { return tgFake.called("sendPhoto") })
+		name := readState().Recording.Name
+		if !clipName.MatchString(name) || readState().Recording.Manual {
+			t.Fatalf("recording = %+v", readState().Recording)
+		}
+		if !tgFake.called("sendPhoto chat=42 text=Motion at ", "\nhttps://judasz.example markup=", "jpeg=true",
+			`{"text":"Live","url":"https://judasz.example"}`, `{"text":"Clip","url":"https://judasz.example/api/rec/`+name+`"}`,
+			`{"text":"Keep recording","callback_data":"keep:`+name+`"}`) {
+			t.Errorf("telegram got %q", tgFake.calls)
+		}
+
+		// A press from another chat is refused, ours keeps the clip.
+		tgFake.press(666, "keep:"+name)
+		eventually(t, "refusal", func() bool { return tgFake.called("answerCallbackQuery", "Not allowedpress1") })
+		if findClip(name).Kept {
+			t.Fatal("a stranger kept the clip")
+		}
+		tgFake.press(42, "keep:"+name)
+		eventually(t, "kept", func() bool { return tgFake.called("answerCallbackQuery", "Keptpress2") })
+		if !tgFake.called("editMessageReplyMarkup chat=42", `{"callback_data":"kept","text":"Kept"}`) || !findClip(name).Kept {
+			t.Errorf("not shown as kept: %q", tgFake.calls)
+		}
+		tgFake.press(42, "keep:../../etc/passwd")
+		eventually(t, "bad name refused", func() bool { return tgFake.called("answerCallbackQuery", "Not kept: no such clippress3") })
+
+		// The event ends ten seconds after the motion does, and so does the clip.
+		fake.set(func() { fake.motion = false })
+		eventually(t, "end of the clip", func() bool { return readState().Recording.Name == "" })
+		c := findClip(name)
+		if age := time.Since(time.Unix(c.Time, 0)); c.Active || c.Size < 10000 || age < 0 || age > time.Minute {
+			t.Fatalf("clip = %+v, started %v ago", c, age)
+		}
+		code, video := get("/api/rec/" + name)
+		if code != 200 || int64(len(video)) != c.Size || !bytes.Contains(video[:16], []byte("ftyp")) {
+			t.Errorf("GET clip = %d, %d bytes", code, len(video))
+		}
+		req, _ := http.NewRequest("GET", site.URL+"/api/rec/"+name, nil)
+		req.Header.Set("Range", "bytes=100-199") // players seek with ranges
+		if resp, err := http.DefaultClient.Do(req); err != nil || resp.StatusCode != 206 || resp.Header.Get("Content-Type") != "video/mp4" {
+			t.Errorf("range request: %v, %v", resp, err)
+		}
+
+		// Cleanup: the old clip is gone, the old kept one is not.
+		eventually(t, "cleanup", func() bool { return findClip(oldClip) == nil })
+		if findClip(oldKept) == nil {
+			t.Error("cleanup deleted a kept clip")
+		}
+		if _, err := os.Stat(filepath.Join(clipDir, "notes.txt")); err != nil {
+			t.Error("cleanup deleted a file that is not a clip")
+		}
+
+		// Delete, and names that try to leave the folder.
+		if code := post("/api/rec/"+name, "delete"); code != 204 || findClip(name) != nil {
+			t.Errorf("delete = %d", code)
+		}
+		for _, bad := range []string{"..%2Fnotes.txt", "notes.txt", "..%2F..%2Fetc%2Fpasswd", name} {
+			if code, _ := get("/api/rec/" + bad); code != 404 {
+				t.Errorf("GET %s = %d, want 404", bad, code)
+			}
+			if code := post("/api/rec/"+bad, "delete"); code != 404 {
+				t.Errorf("delete %s = %d, want 404", bad, code)
+			}
+		}
+		if _, err := os.Stat(filepath.Join(clipDir, "notes.txt")); err != nil {
+			t.Error("a bad name deleted a file outside the clips")
+		}
+	})
+
+	t.Run("manual recording", func(t *testing.T) {
+		if code := post("/api/record", "start"); code != 204 {
+			t.Fatalf("start = %d", code)
+		}
+		st := readState()
+		if !st.Recording.Manual || st.Recording.Name == "" {
+			t.Fatalf("recording = %+v", st.Recording)
+		}
+		if code := post("/api/record", "start"); code != 409 {
+			t.Errorf("second start = %d, want 409", code)
+		}
+		if code := post("/api/rec/"+st.Recording.Name, "delete"); code != 404 || findClip(st.Recording.Name) == nil {
+			t.Errorf("a clip being recorded was deleted: %d", code)
+		}
+		eventually(t, "video in the clip", func() bool { return findClip(st.Recording.Name).Size > 10000 })
+		if code := post("/api/record", "stop"); code != 204 {
+			t.Errorf("stop = %d", code)
+		}
+		c := findClip(st.Recording.Name)
+		if c == nil || c.Active || !c.Kept || readState().Recording.Name != "" {
+			t.Errorf("manual clip = %+v, want finished and kept", c)
+		}
+	})
+
+	t.Run("snapshots", func(t *testing.T) {
+		state := readState()
+		if len(state.Events) != 1 || state.CameraError != "" || !state.Sub {
+			t.Fatalf("state = %+v", state)
+		}
 		path := fmt.Sprintf("/api/snap/%d", state.Events[0].ID)
 		if code, img := get(path); code != 200 || !bytes.Equal(img, fake.still) {
 			t.Errorf("GET %s = %d, %d bytes", path, code, len(img))
@@ -472,17 +653,17 @@ func TestIntegration(t *testing.T) {
 	})
 
 	t.Run("telegram errors hide the token", func(t *testing.T) {
-		if err := tg.sendText(ctx, "hello"); err != nil {
+		if err := tg.sendText(ctx, "hello", nil); err != nil {
 			t.Error(err)
 		}
 		gone := &telegram{"http://127.0.0.1:1/bot" + testToken, "42", http.DefaultClient}
-		err := gone.sendPhoto(ctx, "x", fake.still)
+		err := gone.sendPhoto(ctx, "x", fake.still, nil)
 		if err == nil {
 			t.Fatal("no error")
 		}
 		noSecrets(t, "telegram error", err.Error())
 		wrong := &telegram{tgSrv.URL + "/botwrong", "42", http.DefaultClient}
-		if err := wrong.sendText(ctx, "x"); err == nil || !strings.Contains(err.Error(), "Unauthorized") {
+		if err := wrong.sendText(ctx, "x", nil); err == nil || !strings.Contains(err.Error(), "Unauthorized") {
 			t.Errorf("rejected message was not an error: %v", err)
 		}
 	})
@@ -594,7 +775,7 @@ func TestDemo(t *testing.T) {
 	camSrv := httptest.NewServer(&fakeCamera{still: still.Bytes(), motion: true})
 	defer camSrv.Close()
 	env := map[string]string{
-		"LISTEN": addr, "STATE_DIRECTORY": t.TempDir(),
+		"LISTEN": addr, "STATE_DIRECTORY": t.TempDir(), "RECORD_DIR": t.TempDir(),
 		"CAM_HOST": strings.TrimPrefix(camSrv.URL, "http://"), "CAM_USER": "admin", "CAM_PASS": testPass,
 	}
 	if err := run(func(key string) string { return env[key] }); err != nil {

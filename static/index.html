@@ -21,6 +21,7 @@
     <judasz-video id="video"></judasz-video>
     <p id="banner" role="status">Loading</p>
     <div id="tools">
+      <button id="record" hidden>Record</button>
       <button id="sound" aria-pressed="false">Sound off</button>
       <button id="quality" hidden>HD</button>
       <button id="fullscreen">Fullscreen</button>
@@ -46,8 +47,18 @@
     <p id="empty">No motion since the last restart.</p>
     <ul id="strip"></ul>
   </section>
+
+  <section id="recordings" hidden>
+    <h2>Recordings</h2>
+    <p id="noclips">No recordings yet.</p>
+    <ul id="clips"></ul>
+  </section>
 </main>
 
-<dialog id="viewer"><img alt="Motion snapshot"><form method="dialog"><button>Close</button></form></dialog>
+<dialog id="viewer">
+  <img alt="Motion snapshot">
+  <video controls playsinline></video>
+  <form method="dialog"><button>Close</button></form>
+</dialog>
 </body>
 </html>

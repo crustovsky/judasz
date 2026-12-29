@@ -4,6 +4,8 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -157,17 +159,40 @@ func TestPTZSettling(t *testing.T) {
 	})
 }
 
-// fakeAlerts is a camera and a Telegram for the watcher.
+// fakeAlerts is a camera, a Telegram and a recorder for the watcher.
 type fakeAlerts struct {
 	mu                        sync.Mutex
 	motionOn, settling        bool
 	motionErr, snapErr, tgErr error
 	polls                     []time.Duration // since start
 	sent                      []string        // "photo@120s" or "text@120s"
-	start                     time.Time
+	buttons                   [][][]button    // of each message sent
+	clips                     []string        // "start@0s", "stop@30s"
+	manualClip                string          // a manual recording in progress
+	begin                     time.Time
 }
 
-func (f *fakeAlerts) since() time.Duration { return time.Since(f.start).Round(time.Second) }
+func (f *fakeAlerts) start(_ context.Context, manual bool) string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.manualClip != "" {
+		return ""
+	}
+	f.clips = append(f.clips, "start@"+f.since().String())
+	return fmt.Sprintf("clip%d.mp4", len(f.clips))
+}
+
+func (f *fakeAlerts) stop(manual bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := len(f.clips); n > 0 && strings.HasPrefix(f.clips[n-1], "start") {
+		f.clips = append(f.clips, "stop@"+f.since().String())
+	}
+}
+
+func (f *fakeAlerts) active() (string, bool) { return f.manualClip, f.manualClip != "" }
+
+func (f *fakeAlerts) since() time.Duration { return time.Since(f.begin).Round(time.Second) }
 
 func (f *fakeAlerts) motion(context.Context) (bool, error) {
 	f.mu.Lock()
@@ -182,19 +207,21 @@ func (f *fakeAlerts) snap(context.Context) ([]byte, error) {
 	return []byte{0xFF, 0xD8, 1}, f.snapErr
 }
 
-func (f *fakeAlerts) sendPhoto(_ context.Context, caption string, _ []byte) error {
+func (f *fakeAlerts) sendPhoto(_ context.Context, caption string, _ []byte, buttons [][]button) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.tgErr != nil {
 		return f.tgErr
 	}
+	f.buttons = append(f.buttons, buttons)
 	f.sent = append(f.sent, "photo@"+f.since().String())
 	return nil
 }
 
-func (f *fakeAlerts) sendText(_ context.Context, text string) error {
+func (f *fakeAlerts) sendText(_ context.Context, text string, buttons [][]button) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.buttons = append(f.buttons, buttons)
 	f.sent = append(f.sent, "text@"+f.since().String())
 	return nil
 }
@@ -211,8 +238,8 @@ func watcherTest(t *testing.T, setup func(f *fakeAlerts), fn func(f *fakeAlerts,
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		f := &fakeAlerts{start: time.Now()}
-		w := &watcher{motion: f.motion, snap: f.snap, tg: f, pageURL: "https://judasz.example",
+		f := &fakeAlerts{begin: time.Now()}
+		w := &watcher{motion: f.motion, snap: f.snap, tg: f, rec: f, pageURL: "https://judasz.example",
 			settling: func() bool { f.mu.Lock(); defer f.mu.Unlock(); return f.settling }}
 		setup(f)
 		go w.run(ctx)
@@ -230,10 +257,15 @@ func (f *fakeAlerts) expectSent(t *testing.T, want ...string) {
 	}
 }
 
-func TestAlertCooldown(t *testing.T) {
+// Motion that never ends is cut into events of five minutes, each with its
+// own clip and alert.
+func TestLastingMotion(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
-		time.Sleep(5 * time.Minute)
-		f.expectSent(t, "photo@0s", "photo@2m0s", "photo@4m0s")
+		time.Sleep(11 * time.Minute)
+		f.expectSent(t, "photo@0s", "photo@5m2s", "photo@10m4s")
+		if want := []string{"start@0s", "stop@5m0s", "start@5m2s", "stop@10m2s", "start@10m4s"}; !slices.Equal(f.clips, want) {
+			t.Fatalf("clips %v, want %v", f.clips, want)
+		}
 		if events, _ := w.state(); len(events) != 3 || events[0].Time < events[2].Time {
 			t.Fatalf("events = %v, want 3, newest first", events)
 		}
@@ -284,8 +316,8 @@ func TestAlertFallsBackToText(t *testing.T) {
 			t.Fatal("an event without a snapshot was stored")
 		}
 		f.set(func() { f.snapErr, f.tgErr = nil, errors.New("telegram down") })
-		time.Sleep(2 * time.Minute)
-		f.expectSent(t, "text@0s", "text@2m0s")
+		time.Sleep(6 * time.Minute)
+		f.expectSent(t, "text@0s", "text@5m2s")
 		if events, _ := w.state(); len(events) != 1 {
 			t.Fatal("the snapshot was not kept for the page")
 		}
@@ -294,9 +326,47 @@ func TestAlertFallsBackToText(t *testing.T) {
 
 func TestEventsAreCapped(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
-		time.Sleep(time.Hour)
+		time.Sleep(3 * time.Hour)
 		if events, _ := w.state(); len(events) != keepEvents {
 			t.Fatalf("%d events kept, want %d", len(events), keepEvents)
+		}
+	})
+}
+
+// One clip per event, from the first motion until it has been gone for ten
+// seconds. Alerts are rarer than events; the clip is recorded all the same.
+func TestEventRecordsUntilMotionEnds(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(21 * time.Second)
+		f.set(func() { f.motionOn = false }) // last seen at 20s
+		time.Sleep(20 * time.Second)
+		f.set(func() { f.motionOn = true }) // seen again at 42s, inside the cooldown
+		time.Sleep(4 * time.Second)
+		f.set(func() { f.motionOn = false }) // last seen at 44s
+		time.Sleep(30 * time.Second)
+		f.expectSent(t, "photo@0s")
+		if want := []string{"start@0s", "stop@30s", "start@42s", "stop@54s"}; !slices.Equal(f.clips, want) {
+			t.Fatalf("clips %v, want %v", f.clips, want)
+		}
+		want := [][]button{
+			{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/api/rec/clip1.mp4"}},
+			{{Text: "Keep recording", Data: "keep:clip1.mp4"}},
+		}
+		if !reflect.DeepEqual(f.buttons[0], want) {
+			t.Fatalf("buttons %v, want %v", f.buttons[0], want)
+		}
+	})
+}
+
+// During a manual recording, which is kept anyway, the alert links to it and
+// offers no Keep button. The event must not end the manual recording.
+func TestAlertDuringManualRecording(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.manualClip = true, "manual.mp4" }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(time.Second)
+		f.expectSent(t, "photo@0s")
+		want := [][]button{{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/api/rec/manual.mp4"}}}
+		if !reflect.DeepEqual(f.buttons[0], want) || len(f.clips) != 0 {
+			t.Fatalf("buttons %v, clips %v", f.buttons[0], f.clips)
 		}
 	})
 }

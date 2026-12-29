@@ -14,8 +14,9 @@ import (
 var staticFiles embed.FS
 
 // newHandler builds the whole site. live serves /live/, the go2rtc proxy.
-// hasSub tells the page that a low bandwidth stream exists.
-func newHandler(m *mover, w *watcher, live http.Handler, hasSub bool) http.Handler {
+// hasSub tells the page that a low bandwidth stream exists. rec is nil when
+// recording is off.
+func newHandler(m *mover, w *watcher, rec *recorder, live http.Handler, hasSub bool) http.Handler {
 	mux := http.NewServeMux()
 
 	static, _ := fs.Sub(staticFiles, "static")
@@ -57,8 +58,62 @@ func newHandler(m *mover, w *watcher, live http.Handler, hasSub bool) http.Handl
 		events, camErr := w.state()
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Header().Set("Cache-Control", "no-store")
-		json.NewEncoder(rw).Encode(map[string]any{"events": events, "cameraError": camErr, "sub": hasSub})
+		state := map[string]any{"events": events, "cameraError": camErr, "sub": hasSub}
+		if rec != nil {
+			name, manual := rec.active()
+			state["clips"] = rec.list()
+			state["recording"] = map[string]any{"name": name, "manual": manual}
+		}
+		json.NewEncoder(rw).Encode(state)
 	})
+
+	if rec != nil {
+		// Manual recording: op=start or op=stop.
+		mux.HandleFunc("POST /api/record", func(rw http.ResponseWriter, r *http.Request) {
+			switch r.FormValue("op") {
+			case "start":
+				// Not the request's context: the clip outlives the request.
+				if rec.start(context.WithoutCancel(r.Context()), true) == "" {
+					http.Error(rw, "a clip is being recorded already", http.StatusConflict)
+					return
+				}
+			case "stop":
+				rec.stop(true)
+			default:
+				http.Error(rw, "bad request", http.StatusBadRequest)
+				return
+			}
+			rw.WriteHeader(http.StatusNoContent)
+		})
+
+		// A clip: GET plays it, POST with op=keep or op=delete changes it.
+		mux.HandleFunc("GET /api/rec/{name}", func(rw http.ResponseWriter, r *http.Request) {
+			path := rec.path(r.PathValue("name"))
+			if path == "" {
+				http.NotFound(rw, r)
+				return
+			}
+			rw.Header().Set("Content-Type", "video/mp4")
+			http.ServeFile(rw, r, path)
+		})
+		mux.HandleFunc("POST /api/rec/{name}", func(rw http.ResponseWriter, r *http.Request) {
+			var err error
+			switch r.FormValue("op") {
+			case "keep":
+				err = rec.keep(r.PathValue("name"))
+			case "delete":
+				err = rec.remove(r.PathValue("name"))
+			default:
+				http.Error(rw, "bad request", http.StatusBadRequest)
+				return
+			}
+			if err != nil {
+				http.Error(rw, err.Error(), http.StatusNotFound)
+				return
+			}
+			rw.WriteHeader(http.StatusNoContent)
+		})
+	}
 
 	// /api/snap/<id> is the full snapshot, /api/snap/<id>?thumb the small one.
 	mux.HandleFunc("GET /api/snap/{id}", func(rw http.ResponseWriter, r *http.Request) {

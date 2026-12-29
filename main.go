@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync/atomic"
 	"syscall"
@@ -199,8 +200,29 @@ func run(env func(string) string) error {
 
 	m := newMover(cam.ptz)
 	w := &watcher{motion: cam.motion, snap: cam.snap, settling: m.settling, pageURL: pageURL}
+
+	// Recording is on when there is a place to put the clips.
+	var rec *recorder
+	if dir := env("RECORD_DIR"); dir != "" {
+		days, err := strconv.Atoi(env("RECORD_DAYS"))
+		if err != nil || days < 1 {
+			days = 7
+		}
+		rec, err = newRecorder(dir, "http://"+go2rtcAddr+"/api/stream.mp4?src=cam", time.Duration(days)*24*time.Hour)
+		if err != nil {
+			return fmt.Errorf("RECORD_DIR is not writable: %w", err)
+		}
+		w.rec = rec
+		go rec.cleanup(ctx)
+		log.Printf("recording motion to %s, clips are deleted after %d days unless kept", dir, days)
+	}
+
 	if env("TG_TOKEN") != "" && env("TG_CHAT") != "" {
-		w.tg = newTelegram(env("TG_TOKEN"), env("TG_CHAT"))
+		tg := newTelegram(env("TG_TOKEN"), env("TG_CHAT"))
+		w.tg = tg
+		if rec != nil {
+			go tg.listen(ctx, rec.keep)
+		}
 	} else {
 		log.Print("TG_TOKEN or TG_CHAT not set: no Telegram alerts")
 	}
@@ -229,7 +251,7 @@ func run(env func(string) string) error {
 		}
 	}()
 
-	ready := newHandler(m, w, liveProxy(go2rtcAddr), len(streams) > 1)
+	ready := newHandler(m, w, rec, liveProxy(go2rtcAddr), len(streams) > 1)
 	site.Store(&ready)
 
 	select {

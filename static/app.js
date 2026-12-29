@@ -196,6 +196,7 @@ async function refresh() {
 	if (Date.now() >= flashUntil) notice(cameraError);
 	if (!state) return;
 	$('quality').hidden = !state.sub;
+	showRecordings(state);
 
 	const ids = state.events.map(e => e.id).join();
 	if (ids === shown) return;
@@ -213,15 +214,71 @@ async function refresh() {
 		img.alt = '';
 		time.textContent = (today ? '' : when.toLocaleDateString([], {day: 'numeric', month: 'short'}) + ' ') +
 			when.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'});
-		button.onclick = () => {
-			$('viewer').querySelector('img').src = 'api/snap/' + e.id;
-			$('viewer').showModal();
-		};
+		button.onclick = () => view('img', 'api/snap/' + e.id);
 		button.append(img, time);
 		li.append(button);
 		return li;
 	}));
 }
+// The viewer shows a snapshot or plays a clip.
+function view(kind, src) {
+	for (const el of $('viewer').querySelectorAll('img, video')) {
+		el.hidden = el.localName !== kind;
+		if (el.hidden) el.removeAttribute('src');
+		else el.src = src;
+	}
+	$('viewer').showModal();
+}
+$('viewer').addEventListener('close', () => $('viewer').querySelector('video').pause());
+
+// Recordings: one clip per motion event, and manual ones from the button.
+
+let clipsShown = '';
+
+function post(url, op) {
+	return fetch(url, {method: 'POST', body: new URLSearchParams({op})}).then(async res => {
+		if (!res.ok) flash((await res.text()).trim() || 'Request failed');
+		refresh();
+	}, () => flash('Judasz is not answering'));
+}
+
+function showRecordings(state) {
+	$('record').hidden = $('recordings').hidden = !state.clips;
+	if (!state.clips) return;
+
+	const {name, manual} = state.recording;
+	$('record').classList.toggle('on', !!name);
+	$('record').textContent = !name ? 'Record' : manual ? 'Stop' : 'Recording';
+	$('record').disabled = !!name && !manual; // a motion clip ends by itself
+	$('record').onclick = () => post('api/record', name ? 'stop' : 'start');
+
+	const shown = JSON.stringify(state.clips);
+	if (shown === clipsShown) return;
+	clipsShown = shown;
+	$('noclips').hidden = state.clips.length > 0;
+	$('clips').replaceChildren(...state.clips.map(c => {
+		const li = document.createElement('li');
+		const what = document.createElement('span');
+		const note = document.createElement('small');
+		what.className = 'what';
+		what.textContent = new Date(c.time * 1000).toLocaleString([], {day: 'numeric', month: 'short', hour: '2-digit', minute: '2-digit', second: '2-digit'});
+		note.textContent = (c.size / 1e6).toFixed(1) + ' MB' + (c.active ? ', recording' : '') + (c.kept ? ', kept' : '');
+		note.className = c.active ? 'live' : c.kept ? 'kept' : '';
+		what.append(note);
+		const button = (text, action) => {
+			const b = document.createElement('button');
+			b.textContent = text;
+			b.onclick = action;
+			return b;
+		};
+		const url = 'api/rec/' + c.name;
+		li.append(what, button('Play', () => view('video', url)));
+		if (!c.kept) li.append(button('Keep', () => post(url, 'keep')));
+		if (!c.active) li.append(button('Delete', () => confirm('Delete this recording?') && post(url, 'delete')));
+		return li;
+	}));
+}
+
 refresh();
 setInterval(refresh, 5000);
 document.addEventListener('visibilitychange', refresh);

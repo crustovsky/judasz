@@ -55,6 +55,9 @@ judasz-video video { max-height: max(30vh, calc(100dvh - 270px)); object-fit: co
 #tools { position: absolute; right: 8px; bottom: 8px; display: flex; gap: 8px; }
 #tools button { padding: 8px 12px; background: rgb(20 22 26 / .75); border-color: transparent; }
 #tools button[aria-pressed="true"] { color: var(--accent); }
+#record::before { content: ""; display: inline-block; width: 10px; height: 10px; margin-right: 6px; border-radius: 50%; background: var(--dim); }
+#record.on { color: var(--bad); }
+#record.on::before { background: var(--bad); }
 
 /* Controls */
 
@@ -106,18 +109,27 @@ button.held { background: var(--accent); border-color: var(--accent); color: #14
 
 /* Motion snapshots */
 
-#motion { padding: 0 16px 24px; }
-#motion h2 { margin: 8px 0; font-size: 14px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
-#empty { margin: 0; color: var(--dim); }
+#motion, #recordings { padding: 0 16px 24px; }
+#motion h2, #recordings h2 { margin: 8px 0; font-size: 14px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
+#empty, #noclips { margin: 0; color: var(--dim); }
 
 #strip { display: flex; gap: 8px; margin: 0; padding: 0 0 8px; list-style: none; overflow-x: auto; }
 #strip button { display: block; padding: 0; overflow: hidden; background: #000; }
 #strip img { display: block; width: 168px; height: 126px; object-fit: cover; }
 #strip span { display: block; padding: 4px 0; font-size: 13px; color: var(--dim); background: var(--panel); }
 
+#clips { margin: 0; padding: 0; list-style: none; }
+#clips li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; padding: 8px 0; border-top: 1px solid var(--line); }
+#clips .what { flex: 1 1 12em; }
+#clips .what small { display: block; color: var(--dim); }
+#clips button { padding: 10px 14px; }
+#clips .kept { color: var(--accent); }
+#clips .live { color: var(--bad); }
+
 #viewer { max-width: 96vw; padding: 0; border: 1px solid var(--line); border-radius: 12px; background: var(--panel); }
 #viewer::backdrop { background: rgb(0 0 0 / .8); }
-#viewer img { display: block; max-width: 96vw; max-height: 82vh; }
+#viewer img, #viewer video { display: block; max-width: 96vw; max-height: 82vh; }
+#viewer [hidden] { display: none; }
 #viewer button { display: block; width: 100%; padding: 14px; border: 0; border-radius: 0; }
 
 /* Phone held sideways: video on the left, controls on the right */
@@ -129,5 +141,5 @@ button.held { background: var(--accent); border-color: var(--accent); color: #14
 	#pad { grid-template: "a up b" 56px "left c right" 56px "d down e" 56px / 56px 56px 56px; }
 	#zoom { grid-auto-flow: column; }
 	#zoom button { width: 56px; height: 56px; }
-	#motion { grid-column: 1 / -1; padding-top: 16px; }
+	#motion, #recordings { grid-column: 1 / -1; padding-top: 16px; }
 }

@@ -9,10 +9,11 @@ COPY . .
 RUN --mount=type=cache,target=/root/.cache/go-build \
     CGO_ENABLED=0 go build -trimpath -ldflags="-s -w" -o /judasz . && mkdir /state
 
-# Static binary, CA certificates and time zones. No shell, runs as nonroot.
+# Static binary, CA certificates and time zones. No shell. Compose sets the
+# user, so the state volume starts out writable by whoever that is.
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /judasz /judasz
-COPY --from=build --chown=nonroot:nonroot /state /state
+COPY --from=build --chmod=1777 /state /state
 ENV STATE_DIRECTORY=/state
 VOLUME /state
 ENTRYPOINT ["/judasz"]

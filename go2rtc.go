@@ -48,8 +48,9 @@ func startGo2rtc(ctx context.Context, dir string, streams map[string]string) (st
 	// The config holds the camera password, so it travels over stdin, not
 	// argv. Every listener go2rtc opens by default is pinned or disabled:
 	// RTSP would otherwise serve the camera on all interfaces without a login.
+	// stream.mp4 is what the recorder reads, on loopback, past the proxy.
 	config, _ := json.Marshal(map[string]any{
-		"api":     map[string]any{"listen": addr, "allow_paths": []string{"/", "/api/ws"}},
+		"api":     map[string]any{"listen": addr, "allow_paths": []string{"/", "/api/ws", "/api/stream.mp4"}},
 		"rtsp":    map[string]any{"listen": ""},
 		"webrtc":  map[string]any{"listen": ""},
 		"streams": streams,

@@ -6,9 +6,14 @@ services:
     image: judasz
     container_name: judasz
     restart: unless-stopped
+    # Runs as you, so the recordings on the host are yours to open and delete.
+    user: "${PUID:-1000}:${PGID:-1000}"
     env_file: .env
+    environment:
+      RECORD_DIR: /recordings # in the container. RECORD_DIR in .env is the host folder
     volumes:
       - state:/state # tailnet identity and the extracted go2rtc
+      - ${RECORD_DIR:-./recordings}:/recordings
     read_only: true
     tmpfs: [/tmp]
     cap_drop: [ALL]

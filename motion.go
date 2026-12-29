@@ -3,16 +3,9 @@ package main
 import (
 	"bytes"
 	"context"
-	"encoding/json"
-	"errors"
-	"fmt"
 	"image"
 	"image/jpeg"
-	"io"
 	"log"
-	"mime/multipart"
-	"net/http"
-	"net/url"
 	"sync"
 	"time"
 )
@@ -21,6 +14,8 @@ const (
 	pollInterval  = 2 * time.Second
 	errorBackoff  = 30 * time.Second
 	alertCooldown = 120 * time.Second
+	eventQuiet    = 10 * time.Second // an event ends after this long without motion
+	eventMaxLen   = 5 * time.Minute  // or here; lasting motion starts a new event
 	keepEvents    = 20
 )
 
@@ -33,8 +28,15 @@ type event struct {
 }
 
 type alerter interface {
-	sendPhoto(ctx context.Context, caption string, img []byte) error
-	sendText(ctx context.Context, text string) error
+	sendPhoto(ctx context.Context, caption string, img []byte, buttons [][]button) error
+	sendText(ctx context.Context, text string, buttons [][]button) error
+}
+
+// clips is the recorder, as the watcher sees it.
+type clips interface {
+	start(ctx context.Context, manual bool) string
+	stop(manual bool)
+	active() (name string, manual bool)
 }
 
 // watcher polls the camera for motion and raises alerts.
@@ -43,6 +45,7 @@ type watcher struct {
 	snap     func(context.Context) ([]byte, error)
 	settling func() bool
 	tg       alerter // nil: no Telegram
+	rec      clips   // nil: no recording
 	pageURL  string
 
 	mu     sync.Mutex
@@ -50,17 +53,50 @@ type watcher struct {
 	camErr string  // last polling error, "" when the camera answers
 }
 
+// run polls for motion. Motion starts an event: one clip, and an alert unless
+// one went out in the last two minutes. The event lasts until the motion has
+// been gone for a while.
 func (w *watcher) run(ctx context.Context) {
-	var lastAlert time.Time
+	var (
+		inEvent                      bool
+		started, lastSeen, lastAlert time.Time
+	)
+	end := func() {
+		inEvent = false
+		if w.rec != nil {
+			w.rec.stop(false)
+		}
+	}
+	defer end()
 	for ctx.Err() == nil {
 		wait := pollInterval
 		on, err := w.motion(ctx)
 		w.setCamErr(err)
-		if err != nil {
+		now := time.Now()
+		switch {
+		case err != nil:
 			wait = errorBackoff
-		} else if on && !w.settling() && time.Since(lastAlert) >= alertCooldown {
-			lastAlert = time.Now()
-			w.alert(ctx, lastAlert)
+			end()
+		case inEvent:
+			if on {
+				lastSeen = now
+			}
+			if now.Sub(lastSeen) >= eventQuiet || now.Sub(started) >= eventMaxLen {
+				end()
+			}
+		case on && !w.settling():
+			inEvent, started, lastSeen = true, now, now
+			var clip string
+			manual := false
+			if w.rec != nil {
+				if clip = w.rec.start(ctx, false); clip == "" {
+					clip, manual = w.rec.active() // a manual recording covers this event
+				}
+			}
+			if now.Sub(lastAlert) >= alertCooldown {
+				lastAlert = now
+				w.alert(ctx, now, clip, manual)
+			}
 		}
 		select {
 		case <-time.After(wait):
@@ -85,10 +121,20 @@ func (w *watcher) setCamErr(err error) {
 	}
 }
 
-func (w *watcher) alert(ctx context.Context, now time.Time) {
+// alert sends the snapshot with the page's address, which Telegram turns into
+// a link, and buttons: open the live page, open the clip, keep the clip.
+func (w *watcher) alert(ctx context.Context, now time.Time, clip string, kept bool) {
 	text := "Motion at " + now.Format("15:04:05")
+	var buttons [][]button
 	if w.pageURL != "" {
 		text += "\n" + w.pageURL
+		buttons = [][]button{{{Text: "Live", URL: w.pageURL}}}
+		if clip != "" {
+			buttons[0] = append(buttons[0], button{Text: "Clip", URL: w.pageURL + "/api/rec/" + clip})
+		}
+	}
+	if clip != "" && !kept {
+		buttons = append(buttons, []button{{Text: "Keep recording", Data: "keep:" + clip}})
 	}
 	img, err := w.snap(ctx)
 	if err != nil {
@@ -106,12 +152,12 @@ func (w *watcher) alert(ctx context.Context, now time.Time) {
 		return
 	}
 	if img != nil {
-		if err = w.tg.sendPhoto(ctx, text, img); err == nil {
+		if err = w.tg.sendPhoto(ctx, text, img, buttons); err == nil {
 			return
 		}
 		log.Printf("motion: telegram photo failed, sending text: %v", err)
 	}
-	if err := w.tg.sendText(ctx, text); err != nil {
+	if err := w.tg.sendText(ctx, text, buttons); err != nil {
 		log.Printf("motion: telegram message failed: %v", err)
 	}
 }
@@ -147,53 +193,4 @@ func thumbnail(src []byte) []byte {
 		return src
 	}
 	return buf.Bytes()
-}
-
-// telegram sends alerts. The bot token is part of every URL, so errors are
-// scrubbed like the camera's.
-type telegram struct {
-	base, chat string // base is "https://api.telegram.org/bot<token>"
-	hc         *http.Client
-}
-
-func newTelegram(token, chat string) *telegram {
-	return &telegram{"https://api.telegram.org/bot" + token, chat, &http.Client{Timeout: 30 * time.Second}}
-}
-
-func (t *telegram) sendText(ctx context.Context, text string) error {
-	form := url.Values{"chat_id": {t.chat}, "text": {text}}
-	return t.post(ctx, "sendMessage", "application/x-www-form-urlencoded", bytes.NewBufferString(form.Encode()))
-}
-
-func (t *telegram) sendPhoto(ctx context.Context, caption string, img []byte) error {
-	var body bytes.Buffer
-	mw := multipart.NewWriter(&body)
-	mw.WriteField("chat_id", t.chat)
-	mw.WriteField("caption", caption)
-	part, _ := mw.CreateFormFile("photo", "motion.jpg")
-	part.Write(img)
-	mw.Close()
-	return t.post(ctx, "sendPhoto", mw.FormDataContentType(), &body)
-}
-
-func (t *telegram) post(ctx context.Context, method, contentType string, body io.Reader) error {
-	req, err := http.NewRequestWithContext(ctx, "POST", t.base+"/"+method, body)
-	if err != nil {
-		return errors.New("bad telegram address")
-	}
-	req.Header.Set("Content-Type", contentType)
-	resp, err := t.hc.Do(req)
-	if err != nil {
-		return scrub(err)
-	}
-	defer resp.Body.Close()
-	var reply struct {
-		OK          bool   `json:"ok"`
-		Description string `json:"description"`
-	}
-	json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply)
-	if !reply.OK {
-		return fmt.Errorf("telegram: %s: HTTP %d %s", method, resp.StatusCode, reply.Description)
-	}
-	return nil
 }
