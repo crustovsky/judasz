@@ -123,7 +123,7 @@ POST to `http://CAM_HOST/cgi-bin/api.cgi?cmd=CMD&token=..` with a JSON array bod
 
 The reply is an array. Success is `code == 0` in the first item, not just HTTP 200.
 
-- `Login`: sent without a token, with `{"User": {"Version": "0", "userName": .., "password": ..}}` as `param`. Returns `Token.name` and `Token.leaseTime` (3600 s). Reuse the token, renew it at half the lease, and log in again when a reply has `rspCode` -6.
+- `Login`: sent without a token, with `{"User": {"Version": "0", "userName": .., "password": ..}}` as `param`. Returns `Token.name` and `Token.leaseTime` (3600 s). Reuse the token and log in again when a reply has `rspCode` -6. Renew it at half the lease in the background while the old one stays in use, so that no request, a `Stop` least of all, waits for a login.
 - Never put the password in a URL. The camera supports `user=..&password=..` but rejects passwords with characters such as `%` and `&` that way, however they are encoded. Seen on the real camera.
 - `PtzCtrl`: `Up`, `Down`, `Left`, `Right`, `ZoomInc`, `ZoomDec`, `Stop`. Movement continues until `Stop`.
 - `GetPtzPreset`, `SetPtzPreset`, and `PtzCtrl` with `op` `ToPos` and an `id`: 64 presets holding pan, tilt and zoom. Setting a preset again, even just to rename it, overwrites its position with the current view. Names are ASCII only. The camera does not report its position or when a move has ended, and has no calibration command (`PtzCheck` is not supported); it calibrates when it powers on.
@@ -185,6 +185,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 
 **Recording**
 - One clip per event, copied from go2rtc's `stream.mp4` into a file: main stream, H.264 with AAC, no transcoding. Named by its start time, `2006-01-02_15-04-05.mp4`. The name is the clip's identity everywhere.
+- If the clip ends before the event does, as when the stream drops, the rest of the event is recorded as another clip. Retried at most every 10 s.
 - The clip starts a few seconds into the event, after the motion is noticed and the stream connects. There is no pre-roll, because that needs video around the clock.
 - Clips in `RECORD_DIR` are deleted after `RECORD_DAYS`. Kept clips are moved to `RECORD_DIR/keep` and stay until deleted by hand or from the page. The files are the whole state.
 - Keep works from the alert's button and from the page, also while the clip is still being recorded.

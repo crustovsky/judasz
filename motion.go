@@ -17,6 +17,7 @@ const (
 	alertCooldown = 120 * time.Second
 	eventQuiet    = 10 * time.Second // an event ends after this long without motion
 	eventMaxLen   = 5 * time.Minute  // or here; lasting motion starts a new event
+	clipRetry     = 10 * time.Second // a clip that ended early is started again this often
 	keepEvents    = 20
 )
 
@@ -62,6 +63,7 @@ func (w *watcher) run(ctx context.Context) {
 		inEvent                      bool
 		streak                       int // polls in a row with motion that counts
 		started, lastSeen, lastAlert time.Time
+		lastClip                     time.Time // when recording was last started
 	)
 	end := func() {
 		inEvent = false
@@ -92,9 +94,16 @@ func (w *watcher) run(ctx context.Context) {
 			}
 			if now.Sub(lastSeen) >= eventQuiet || now.Sub(started) >= eventMaxLen {
 				end()
+			} else if w.rec != nil && now.Sub(lastClip) >= clipRetry {
+				// The stream may have dropped. Record the rest of the event
+				// as another clip.
+				if name, _ := w.rec.active(); name == "" {
+					lastClip = now
+					w.rec.start(ctx, false)
+				}
 			}
 		case streak >= motionPolls:
-			inEvent, started, lastSeen = true, now, now
+			inEvent, started, lastSeen, lastClip = true, now, now, now
 			var clip string
 			manual := false
 			if w.rec != nil {

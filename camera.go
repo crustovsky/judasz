@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log"
 	"math/rand/v2"
 	"net"
 	"net/http"
@@ -27,7 +28,10 @@ type camera struct {
 
 	mu       sync.Mutex
 	token    string
-	tokenEnd time.Time
+	renewAt  time.Time // get a new token from here on
+	tokenEnd time.Time // the token is no good from here on
+	renewing bool
+	loginMu  sync.Mutex // one login at a time when there is no token to go on with
 }
 
 func newCamera(host, user, pass string) *camera {
@@ -99,13 +103,47 @@ func (c *camera) post(ctx context.Context, cmd, token string, param map[string]a
 	return reply[0].Value, nil
 }
 
-// login returns a session token, a cached one while it is fresh.
+// login returns a session token, a cached one while it lasts.
+//
+// Nobody waits for a renewal: it starts at half the lease, in the background,
+// while the old token goes on being used. And the lock is never held during
+// a request, so a slow login cannot hold up a Stop.
 func (c *camera) login(ctx context.Context) (string, error) {
 	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.token != "" && time.Now().Before(c.tokenEnd) {
-		return c.token, nil
+	token, now := c.token, time.Now()
+	if token != "" && now.Before(c.tokenEnd) {
+		if now.After(c.renewAt) && !c.renewing {
+			c.renewing = true
+			go func() {
+				ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+				defer cancel()
+				_, err := c.newToken(ctx)
+				c.mu.Lock()
+				c.renewing = false
+				c.mu.Unlock()
+				if err != nil {
+					log.Printf("camera: renewing the login failed, will try again: %v", err)
+				}
+			}()
+		}
+		c.mu.Unlock()
+		return token, nil
 	}
+	c.mu.Unlock()
+
+	// No usable token: everyone has to wait for the one login.
+	c.loginMu.Lock()
+	defer c.loginMu.Unlock()
+	c.mu.Lock()
+	token, fresh := c.token, c.token != "" && time.Now().Before(c.tokenEnd)
+	c.mu.Unlock()
+	if fresh {
+		return token, nil
+	}
+	return c.newToken(ctx)
+}
+
+func (c *camera) newToken(ctx context.Context) (string, error) {
 	v, err := c.post(ctx, "Login", "", map[string]any{
 		"User": map[string]any{"Version": "0", "userName": c.user, "password": c.pass}})
 	if err != nil {
@@ -120,8 +158,10 @@ func (c *camera) login(ctx context.Context) (string, error) {
 	if err := json.Unmarshal(v, &val); err != nil || val.Token.Name == "" {
 		return "", errors.New("camera: unreadable login reply")
 	}
-	// Renew at half the lease, long before the camera drops the token.
-	c.token, c.tokenEnd = val.Token.Name, time.Now().Add(time.Duration(val.Token.LeaseTime)*time.Second/2)
+	lease := time.Duration(val.Token.LeaseTime) * time.Second
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.token, c.renewAt, c.tokenEnd = val.Token.Name, time.Now().Add(lease/2), time.Now().Add(lease*9/10)
 	return c.token, nil
 }
 

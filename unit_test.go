@@ -327,7 +327,14 @@ func (f *fakeAlerts) stop(manual bool) {
 	}
 }
 
-func (f *fakeAlerts) active() (string, bool) { return f.manualClip, f.manualClip != "" }
+func (f *fakeAlerts) active() (string, bool) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if n := len(f.clips); f.manualClip == "" && n > 0 && strings.HasPrefix(f.clips[n-1], "start") {
+		return fmt.Sprintf("clip%d.mp4", n), false
+	}
+	return f.manualClip, f.manualClip != ""
+}
 
 func (f *fakeAlerts) since() time.Duration { return time.Since(f.begin).Round(time.Second) }
 
@@ -510,6 +517,22 @@ func TestEventRecordsUntilMotionEnds(t *testing.T) {
 		if !reflect.DeepEqual(f.buttons[0], want) {
 			t.Fatalf("buttons %v, want %v", f.buttons[0], want)
 		}
+	})
+}
+
+// A clip that ends early, as when the stream drops, is followed by another
+// for the rest of the event.
+func TestClipIsResumed(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(5 * time.Second)
+		f.set(func() { f.clips = append(f.clips, "died@5s") })
+		time.Sleep(20 * time.Second)
+		f.set(func() { f.motionOn = false }) // last seen at 24s
+		time.Sleep(20 * time.Second)
+		if want := []string{"start@2s", "died@5s", "start@12s", "stop@34s"}; !slices.Equal(f.clips, want) {
+			t.Fatalf("clips %v, want %v", f.clips, want)
+		}
+		f.expectSent(t, "photo@2s")
 	})
 }
 
