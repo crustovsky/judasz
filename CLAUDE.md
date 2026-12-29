@@ -204,6 +204,8 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - Show clearly when the stream or a command has failed.
 - `GET /api/health` is for a monitor: 200 while the motion polling reaches the camera, 503 with the reason when it does not. While the camera is still being searched for, every path answers 503.
 - A device that falls more than 8 s behind the live picture cannot decode HD fast enough. The page switches it to SD and says so.
+- When the picture stops, the page connects again at once, without waiting for the old connection to close, which can take a minute when its data has stopped flowing. HD that stops twice in a row is more than the connection carries: the page goes on in SD and says so.
+- Measured: everything from the camera's site through the tailnet shares about 5 Mbit/s. One HD stream needs 3.5 to 4, so a second pull of HD, or any other upload from that site, makes HD stall. SD needs 0.25.
 
 ## Testing
 
