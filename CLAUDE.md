@@ -190,6 +190,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 **UI**
 - Video first, with large touch controls below it. Dark theme, fullscreen button, installable as a PWA.
 - A strip of the last 20 motion snapshots, held in memory only. The strip loads small thumbnails, the full picture opens on tap.
+- The zoom slider stands upright next to the zoom buttons, zoomed in at the top. On a phone held sideways it lies under them.
 - A list of saved positions: tap to go, Rename, Delete, and Save this view.
 - A list of clips with Play, Keep and Delete, and a player.
 - Show clearly when the stream or a command has failed.

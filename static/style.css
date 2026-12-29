@@ -102,10 +102,13 @@ judasz-video video { max-height: max(30vh, calc(100dvh - 270px)); object-fit: co
 [data-op="Right"] svg { rotate: 90deg; }
 [data-op="Down"] svg { rotate: 180deg; }
 
-#zoom { display: grid; gap: 6px; }
+#zoom { display: grid; grid-template-columns: auto auto; gap: 6px 12px; align-items: center; }
+[data-op="ZoomInc"] { grid-area: 1 / 1; }
+[data-op="ZoomDec"] { grid-area: 2 / 1; }
 #zoom button { width: 72px; height: 72px; font-size: 32px; line-height: 1; }
 
-#zoomlevel { grid-column: 1 / -1; justify-self: stretch; height: 40px; margin: 0; accent-color: var(--accent); }
+/* Upright, zoomed in at the top */
+#zoomlevel { grid-area: 1 / 2 / span 2; writing-mode: vertical-lr; direction: rtl; width: 40px; height: 150px; margin: 0; accent-color: var(--accent); }
 
 button.held { background: var(--accent); border-color: var(--accent); color: #14161a; }
 
@@ -149,7 +152,9 @@ button.held { background: var(--accent); border-color: var(--accent); color: #14
 	judasz-video video { max-height: 100dvh; }
 	#controls { grid-template-columns: auto; padding: 8px 12px; gap: 8px; }
 	#pad { grid-template: "a up b" 56px "left c right" 56px "d down e" 56px / 56px 56px 56px; }
-	#zoom { grid-auto-flow: column; }
+	#zoom { gap: 6px; }
+	[data-op="ZoomDec"] { grid-area: 1 / 2; }
+	#zoomlevel { grid-area: 2 / 1 / auto / span 2; writing-mode: horizontal-tb; direction: ltr; width: 118px; height: 32px; }
 	#zoom button { width: 56px; height: 56px; }
 	#positions, #motion, #recordings { grid-column: 1 / -1; padding-top: 16px; }
 }
