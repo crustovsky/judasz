@@ -48,6 +48,10 @@ On the first start the logs show a login link. Open it and approve the device; i
 
 If `CAM_HOST` is empty, Judasz searches the networks your subnet routers share and finds the camera by itself. If the camera is on the Docker machine's own LAN, put its address or network in `CAM_HOST`.
 
+The search sends the camera login, over plain HTTP, to any device on those networks that answers like a Reolink camera. If the camera has a fixed address, putting it in `CAM_HOST` avoids that.
+
+The image builds for x86-64 machines only for now.
+
 Recordings go to `./recordings`, or to the folder in `RECORD_DIR`. The folder must exist and belong to the user the container runs as.
 
 To update: `git pull && docker compose up -d --build`.

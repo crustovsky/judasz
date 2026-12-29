@@ -197,5 +197,12 @@ func newHandler(m *mover, zoom func(context.Context) (int, error), w *watcher, r
 		http.NotFound(rw, r)
 	})
 
-	return http.NewCrossOriginProtection().Handler(mux)
+	// Small request bodies only, and no other site may show the page in a
+	// frame, where it could trick someone into pressing its buttons.
+	site := http.MaxBytesHandler(mux, 64<<10)
+	return http.NewCrossOriginProtection().Handler(http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("X-Frame-Options", "DENY")
+		rw.Header().Set("Content-Security-Policy", "frame-ancestors 'none'")
+		site.ServeHTTP(rw, r)
+	}))
 }

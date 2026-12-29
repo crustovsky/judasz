@@ -31,8 +31,12 @@ type camera struct {
 }
 
 func newCamera(host, user, pass string) *camera {
-	return &camera{host: host, user: user, pass: pass, hc: &http.Client{Timeout: 5 * time.Second}}
+	return &camera{host: host, user: user, pass: pass, hc: &http.Client{Timeout: 5 * time.Second, CheckRedirect: noRedirect}}
 }
+
+// noRedirect keeps a request, and the login in it, from being sent on to
+// wherever the answering device points.
+func noRedirect(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
 
 // scrub drops the URL that net/http puts into its error messages.
 func scrub(err error) error {
@@ -160,7 +164,7 @@ func (c *camera) get(ctx context.Context, pathAndQuery string) (*http.Response, 
 	}
 	// No client timeout: a video stream has no end, and a full-size still
 	// over a slow link may need longer than an API call. The context bounds it.
-	resp, err := (&http.Client{Transport: c.hc.Transport}).Do(req)
+	resp, err := (&http.Client{Transport: c.hc.Transport, CheckRedirect: noRedirect}).Do(req)
 	return resp, token, scrub(err)
 }
 

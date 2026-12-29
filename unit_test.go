@@ -203,6 +203,20 @@ func TestPresetGivesWayToAButton(t *testing.T) {
 	})
 }
 
+// At shutdown a failing Stop is retried for a few seconds, not once.
+func TestShutdownKeepsStopping(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, cancel func()) {
+		m.hold(ctx, "Left", "a")
+		cam.take()
+		cam.mu.Lock()
+		cam.fail = map[string]int{"Stop": 3}
+		cam.mu.Unlock()
+		cancel()
+		time.Sleep(shutdownStop)
+		expect(t, cam, "Stop Stop Stop Stop")
+	})
+}
+
 func TestZoomToALevel(t *testing.T) {
 	moverTest(t, map[string]int{"Zoom9": 1}, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
 		// The camera ends this move itself: no Stop, but motion is ignored

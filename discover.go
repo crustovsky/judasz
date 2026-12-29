@@ -65,7 +65,7 @@ func looksLikeReolink(ctx context.Context, host string) bool {
 		return false
 	}
 	req.Header.Set("Content-Type", "application/json")
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := (&http.Client{CheckRedirect: noRedirect}).Do(req)
 	if err != nil {
 		return false
 	}

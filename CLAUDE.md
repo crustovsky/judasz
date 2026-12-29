@@ -83,7 +83,8 @@ Docker host -> container (this app) -> tailnet -> phone, desktop
 - The only outside service is Telegram, which receives alert text and snapshots. Never send video: alerts link to the clip on the tailnet. Button presses are fetched by long polling, an outgoing request. No webhook.
 - The camera password and bot token must never reach the browser, logs, `ps`, the image or git. A `STREAM_URL` and Telegram URLs contain them, and so do stream URLs with the session token, so never log a raw URL or an unfiltered HTTP error. Two layers enforce this: `scrub` strips the URL from `net/http` errors, and all log output, including go2rtc's, passes through a redactor. go2rtc prints the full stream URL at debug level, so its output must never bypass the log.
 - The camera must never be left moving. See PTZ.
-- State-changing requests are POST and reject cross-origin calls (`http.CrossOriginProtection`).
+- State-changing requests are POST and reject cross-origin calls (`http.CrossOriginProtection`). Request bodies are capped, and the page forbids being shown in a frame.
+- Requests to the camera never follow redirects, which would carry the login elsewhere.
 
 ## Settings
 
@@ -146,8 +147,10 @@ HTTP and RTMP must be enabled in the camera's server settings.
 - Do not use `${VAR}` in the config. It is not expanded.
 - Set `api.allow_paths` to `["/", "/api/ws", "/api/stream.mp4"]`. This blocks `/api/config` and `/api/streams`, which expose the camera password. `stream.mp4` is what the recorder reads, on loopback. It is not proxied.
 - Set `webrtc.listen` and `rtsp.listen` to `""`. By default go2rtc serves every stream over RTSP on `*:8554`, all interfaces, no login. We use MSE over WebSocket: it works through HTTPS and keeps the camera's AAC audio.
+- Set `webrtc.ice_servers` to an empty list. The default is a public STUN server, an outside service. Not yet checked with a hand-made WebRTC offer that this is enough.
 - The API listens on a free loopback port chosen at start.
 - Proxy only `/live/video-rtc.js` and `/live/api/ws`, with the prefix stripped and the `Host` header kept. go2rtc rejects a WebSocket whose `Origin` differs from `Host`, which is wanted, and breaks if the proxy rewrites `Host`.
+- On `/live/api/ws` pass only `src=cam` or `src=cam_sub` and drop every other parameter. go2rtc takes a URL as `src` and fetches it, and with `name=cam` puts it in place of the camera's stream. Seen on 1.11.0.
 - The page does not use go2rtc's `stream.html`. `static/app.js` extends the `VideoRTC` element from `video-rtc.js`, which is how it can report a failed or frozen stream.
 - Two streams are configured: `cam` (main) and `cam_sub` (low bandwidth). The page switches with the HD/SD button. go2rtc pulls a stream only while a viewer is connected.
 - If go2rtc exits, exit too and let Docker restart the container.

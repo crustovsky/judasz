@@ -51,7 +51,21 @@ func (r redactor) Write(p []byte) (int, error) {
 func main() {
 	env := os.Getenv
 	log.SetFlags(0) // `docker compose logs -t` adds the time
-	log.SetOutput(newRedactor(os.Stderr, env("CAM_PASS"), env("TG_TOKEN")))
+	secrets := []string{env("CAM_PASS"), env("TG_TOKEN")}
+	// A STREAM_URL may carry another password: hide it as written and decoded.
+	if raw := env("STREAM_URL"); raw != "" {
+		if _, rest, ok := strings.Cut(raw, "://"); ok {
+			if at := strings.LastIndex(rest, "@"); at >= 0 {
+				if _, p, ok := strings.Cut(rest[:at], ":"); ok {
+					secrets = append(secrets, p)
+					if dec, err := url.PathUnescape(p); err == nil {
+						secrets = append(secrets, dec)
+					}
+				}
+			}
+		}
+	}
+	log.SetOutput(newRedactor(os.Stderr, secrets...))
 	if err := run(env); err != nil {
 		log.Fatal("judasz: ", err)
 	}
@@ -289,9 +303,9 @@ func run(env func(string) string) error {
 			return
 		}
 		start, src := time.Now(), r.URL.Query().Get("src")
-		log.Printf("viewer on %s (%s)", src, route(r.RemoteAddr))
+		log.Printf("viewer on %q (%s)", src, route(r.RemoteAddr))
 		site0.ServeHTTP(rw, r)
-		log.Printf("viewer on %s left after %s (%s)", src, time.Since(start).Round(time.Second), route(r.RemoteAddr))
+		log.Printf("viewer on %q left after %s (%s)", src, time.Since(start).Round(time.Second), route(r.RemoteAddr))
 	})
 	site.Store(&ready)
 

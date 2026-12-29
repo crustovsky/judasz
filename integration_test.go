@@ -482,6 +482,42 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
+	// go2rtc would fetch a URL given as src, and with name=cam put it in
+	// place of the camera.
+	t.Run("stream takes only its two names", func(t *testing.T) {
+		for _, q := range []string{"src=http://127.0.0.1:1/x", "src=http://127.0.0.1:1/x&name=cam", "src=other", ""} {
+			conn, err := net.Dial("tcp", siteHost)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp := upgradeWS(t, conn, siteHost, "/live/api/ws?"+q, "http://"+siteHost)
+			conn.Close()
+			if resp.StatusCode != 400 {
+				t.Errorf("WebSocket with %q = %d, want 400", q, resp.StatusCode)
+			}
+		}
+	})
+
+	t.Run("no framing, small bodies", func(t *testing.T) {
+		resp, err := http.Get(site.URL + "/")
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.Header.Get("X-Frame-Options") != "DENY" || !strings.Contains(resp.Header.Get("Content-Security-Policy"), "frame-ancestors 'none'") {
+			t.Errorf("headers %v", resp.Header)
+		}
+		big := "op=Stop&press=" + strings.Repeat("x", 100<<10)
+		resp, err = http.Post(site.URL+"/api/ptz", "application/x-www-form-urlencoded", strings.NewReader(big))
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != 400 {
+			t.Errorf("large body = %d, want 400", resp.StatusCode)
+		}
+	})
+
 	t.Run("camera client", func(t *testing.T) {
 		if on, err := cam.motion(ctx); err != nil || on {
 			t.Errorf("motion = %v, %v", on, err)

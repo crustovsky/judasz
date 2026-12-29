@@ -7,6 +7,7 @@ import (
 	_ "embed"
 	"encoding/json"
 	"errors"
+	"io"
 	"log"
 	"net"
 	"net/http"
@@ -52,7 +53,7 @@ func startGo2rtc(ctx context.Context, dir string, streams map[string]string) (st
 	config, _ := json.Marshal(map[string]any{
 		"api":     map[string]any{"listen": addr, "allow_paths": []string{"/", "/api/ws", "/api/stream.mp4"}},
 		"rtsp":    map[string]any{"listen": ""},
-		"webrtc":  map[string]any{"listen": ""},
+		"webrtc":  map[string]any{"listen": "", "ice_servers": []any{}}, // no STUN server: nothing but Telegram is contacted
 		"streams": streams,
 	})
 	cmd := exec.CommandContext(ctx, bin, "-config", "/dev/stdin")
@@ -71,9 +72,12 @@ func startGo2rtc(ctx context.Context, dir string, streams map[string]string) (st
 	exited := make(chan error, 1)
 	go func() {
 		// Line by line through log, whose output is redacted.
-		for sc := bufio.NewScanner(out); sc.Scan(); {
+		sc := bufio.NewScanner(out)
+		sc.Buffer(nil, 1<<20)
+		for sc.Scan() {
 			log.Print("go2rtc: ", sc.Text())
 		}
+		io.Copy(io.Discard, out) // after a line too long to log, keep the pipe from filling up
 		exited <- cmd.Wait()
 	}()
 
@@ -94,11 +98,25 @@ func startGo2rtc(ctx context.Context, dir string, streams map[string]string) (st
 // liveProxy forwards the player script and the stream WebSocket to go2rtc.
 // The inbound Host header is kept, so go2rtc's same-origin check on the
 // WebSocket keeps working behind the proxy.
+//
+// Only the two stream names pass. go2rtc would also take a URL as src and
+// fetch it, and with a name parameter even put it in place of a stream.
 func liveProxy(addr string) http.Handler {
-	return http.StripPrefix("/live", &httputil.ReverseProxy{
+	proxy := &httputil.ReverseProxy{
 		Rewrite: func(r *httputil.ProxyRequest) {
 			r.SetURL(&url.URL{Scheme: "http", Host: addr})
 			r.Out.Host = r.In.Host
+			r.Out.URL.RawQuery = ""
+			if src := r.In.URL.Query().Get("src"); src != "" {
+				r.Out.URL.RawQuery = "src=" + src
+			}
 		},
-	})
+	}
+	return http.StripPrefix("/live", http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if src := r.URL.Query().Get("src"); r.URL.Path == "/api/ws" && src != "cam" && src != "cam_sub" {
+			http.Error(w, "unknown stream", http.StatusBadRequest)
+			return
+		}
+		proxy.ServeHTTP(w, r)
+	}))
 }

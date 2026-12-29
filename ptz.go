@@ -9,8 +9,9 @@ import (
 )
 
 const (
-	holdTimeout = 500 * time.Millisecond // stop when the browser's repeats end
-	settleTime  = 10 * time.Second       // motion is ignored this long after a move
+	holdTimeout  = 500 * time.Millisecond // stop when the browser's repeats end
+	settleTime   = 10 * time.Second       // motion is ignored this long after a move
+	shutdownStop = 7 * time.Second        // at shutdown, how long to keep trying to stop
 
 	// A move to a preset. The camera gives no sign of arrival, so these are
 	// waits: for the slowest trip, for a short step past the preset, and for
@@ -135,13 +136,19 @@ func (m *mover) run(ctx context.Context) {
 	// time out in do, which is right: nothing may move before this succeeds.
 	stop := func() {
 		current, seq.step = "", 0
+		begun := time.Now()
 		for delay := 250 * time.Millisecond; ; delay = min(2*delay, 5*time.Second) {
 			err := command("Stop")
 			if err == nil {
 				break
 			}
 			if ctx.Err() != nil {
-				return
+				// Shutting down: keep trying for as long as Docker waits.
+				if time.Since(begun) > shutdownStop {
+					return
+				}
+				time.Sleep(delay)
+				continue
 			}
 			if delay == 250*time.Millisecond {
 				log.Printf("ptz: stop failed, retrying: %v", err)
@@ -164,7 +171,7 @@ func (m *mover) run(ctx context.Context) {
 		select {
 		case <-ctx.Done():
 			if current != "" || seq.step != 0 {
-				stop() // one attempt, see the ctx check in stop
+				stop() // for a few seconds, see the ctx check in stop
 			}
 			return
 
