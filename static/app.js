@@ -33,6 +33,14 @@ class JudaszVideo extends VideoRTC {
 
 	onopen() {
 		const modes = super.onopen();
+		const seen = this.seen = {bytes: 0, chunks: 0, first: 0, last: 0, texts: [], opened: Date.now()};
+		this.ws.addEventListener('message', ev => {
+			if (typeof ev.data === 'string') return seen.texts.push(ev.data.slice(0, 90));
+			seen.bytes += ev.data.byteLength;
+			seen.chunks++;
+			seen.last = Date.now() - seen.opened;
+			seen.first = seen.first || seen.last;
+		});
 		this.onmessage['judasz'] = msg => {
 			if (msg.type === 'error') this.fail('No video from the camera: ' + msg.value);
 		};
@@ -54,6 +62,8 @@ class JudaszVideo extends VideoRTC {
 			text, quality, t: v.currentTime, buffered: b.length ? [b.start(0), b.end(b.length - 1)] : [],
 			ready: v.readyState, paused: v.paused, size: v.videoWidth + 'x' + v.videoHeight, error: v.error && v.error.message,
 			frames: q.totalVideoFrames, dropped: q.droppedVideoFrames, hidden: document.hidden, agent: navigator.userAgent,
+			seen: this.seen, after: this.seen && Date.now() - this.seen.opened, ms: this.mediaSource && this.mediaSource.readyState,
+			sb: this.sourceBuffer && this.sourceBuffer.updating, pending: this.pending && this.pending.length,
 		})}).catch(() => {});
 		banner(text + '. Retrying', true);
 		if (this.ws) this.ws.close();
