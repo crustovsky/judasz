@@ -45,7 +45,7 @@ func startGo2rtc(ctx context.Context, dir string, streams map[string]string) (st
 	addr := l.Addr().String()
 	l.Close()
 
-	// The config holds the camera password, so it travels over stdin, not
+	// The config can hold a password (STREAM_URL), so it travels over stdin, not
 	// argv. Every listener go2rtc opens by default is pinned or disabled:
 	// RTSP would otherwise serve the camera on all interfaces without a login.
 	// stream.mp4 is what the recorder reads, on loopback, past the proxy.

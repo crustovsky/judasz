@@ -33,7 +33,7 @@ type redactor struct {
 func newRedactor(w io.Writer, secrets ...string) redactor {
 	var pairs []string
 	for _, s := range secrets {
-		for _, form := range []string{s, url.QueryEscape(s), esc(s), url.PathEscape(s), url.UserPassword("", s).String()[1:]} {
+		for _, form := range []string{s, url.QueryEscape(s), strings.ReplaceAll(url.QueryEscape(s), "+", "%20"), url.PathEscape(s), url.UserPassword("", s).String()[1:]} {
 			if form != "" {
 				pairs = append(pairs, form, "[redacted]")
 			}
@@ -189,7 +189,10 @@ func run(env func(string) string) error {
 	}
 
 	cam := newCamera(camHost, env("CAM_USER"), env("CAM_PASS"))
-	streams := map[string]string{"cam": cam.streamURL("main"), "cam_sub": cam.streamURL("sub")}
+	streams, err := cam.serveStreams(ctx)
+	if err != nil {
+		return err
+	}
 	if u := env("STREAM_URL"); u != "" {
 		streams = map[string]string{"cam": u}
 	}

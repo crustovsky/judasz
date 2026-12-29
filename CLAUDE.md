@@ -4,7 +4,7 @@ Judasz is Polish for a door peephole. Use `judasz` for the repo, binary, image, 
 
 Web app for one Reolink E1 Zoom: live video, pan/tilt/zoom, Telegram motion alerts with a snapshot, and a clip of every motion event. Replaces the Reolink app. Used from a phone and a desktop.
 
-Status: passes its tests against a fake camera, a fake Telegram and the real go2rtc. Not yet run against the real camera, see the list at the end.
+Status: runs against the real camera. Some things are still unconfirmed, see the list at the end.
 
 ## Principles
 
@@ -68,7 +68,7 @@ Docker host -> container (this app) -> tailnet -> phone, desktop
 ```
 
 - The camera is not a tailnet device. The Docker host reaches its LAN IP through the subnet route, so the host needs `tailscale set --accept-routes`.
-- The container uses Docker's default bridge network. Its traffic to the camera is routed by the host over that subnet route. Both the app and go2rtc use this path, not `tsnet`.
+- The container uses Docker's default bridge network. Its traffic to the camera is routed by the host over that subnet route. This path is used, not `tsnet`.
 - `tsnet` is only how browsers reach the page. It needs no ports, TUN device or privileges.
 - Nothing may depend on where the host is or on its LAN IP.
 - The router at the camera must advertise the camera's LAN, and the route must be approved in the Tailscale admin console. A router that is merely on the tailnet shares nothing. The LAN's range must differ from the Docker host's own LAN, or the route hijacks the host's local traffic.
@@ -78,7 +78,7 @@ Docker host -> container (this app) -> tailnet -> phone, desktop
 
 - Tailnet only. Never publish a port, listen on `0.0.0.0`, use Tailscale Funnel, or use Reolink's UID/P2P service. go2rtc listens on `127.0.0.1` inside the container only.
 - The only outside service is Telegram, which receives alert text and snapshots. Never send video: alerts link to the clip on the tailnet. Button presses are fetched by long polling, an outgoing request. No webhook.
-- The camera password and bot token must never reach the browser, logs, `ps`, the image or git. Camera URLs and Telegram URLs contain them, so never log a raw URL or an unfiltered HTTP error. Two layers enforce this: `scrub` strips the URL from `net/http` errors, and all log output, including go2rtc's, passes through a redactor. go2rtc prints the full stream URL at debug level, so its output must never bypass the log.
+- The camera password and bot token must never reach the browser, logs, `ps`, the image or git. A `STREAM_URL` and Telegram URLs contain them, and so do stream URLs with the session token, so never log a raw URL or an unfiltered HTTP error. Two layers enforce this: `scrub` strips the URL from `net/http` errors, and all log output, including go2rtc's, passes through a redactor. go2rtc prints the full stream URL at debug level, so its output must never bypass the log.
 - The camera must never be left moving. See PTZ.
 - State-changing requests are POST and reject cross-origin calls (`http.CrossOriginProtection`).
 
@@ -90,7 +90,7 @@ All in `.env`, which Compose loads. Commit only `.env.example`, with placeholder
 |---|---|
 | `CAM_HOST` | Optional. Empty: search the networks that subnet routers share with the tailnet. A network such as `192.168.1.0/24`: search it. An address: use it as is |
 | `CAM_USER`, `CAM_PASS` | Camera login |
-| `STREAM_URL` | Optional. Replaces both default streams (HD and SD), password URL-encoded |
+| `STREAM_URL` | Optional. A stream URL given to go2rtc as is, password URL-encoded. Replaces both default streams (HD and SD) |
 | `PAGE_URL` | Optional. Link included in alerts. Default: the app's own tailnet address |
 | `TG_TOKEN`, `TG_CHAT` | Optional. Telegram bot and chat. Without them snapshots only appear on the page |
 | `TZ` | Time zone for the time in alerts and in clip names |
@@ -107,11 +107,11 @@ Compose expands `$` in unquoted values. Values with special characters go in sin
 - Send the password only to hosts that first answer an API request without login the way a Reolink does (a JSON array with a `code`). Never to every web server found.
 - The camera is the host where `GetDevInfo` succeeds with the login. With several, use the first and log them all.
 - Nothing found: retry every 30 s, asking the tailnet for its shared networks each time. Meanwhile the page says what it is waiting for.
-- If a found camera stops answering for 5 minutes, search again. If it has a new address, exit and let Docker restart the container, because go2rtc's config holds the old one.
+- If a found camera stops answering for 5 minutes, search again. If it has a new address, exit and let Docker restart the container, which is the simplest way to start over.
 
 ## Camera API
 
-POST to `http://CAM_HOST/cgi-bin/api.cgi?cmd=CMD&user=..&password=..` with URL-encoded values and a JSON array body:
+POST to `http://CAM_HOST/cgi-bin/api.cgi?cmd=CMD&token=..` with a JSON array body:
 
 ```json
 [{"cmd": "PtzCtrl", "action": 0, "param": {"channel": 0, "op": "Left", "speed": 32}}]
@@ -119,17 +119,20 @@ POST to `http://CAM_HOST/cgi-bin/api.cgi?cmd=CMD&user=..&password=..` with URL-e
 
 The reply is an array. Success is `code == 0` in the first item, not just HTTP 200.
 
+- `Login`: sent without a token, with `{"User": {"Version": "0", "userName": .., "password": ..}}` as `param`. Returns `Token.name` and `Token.leaseTime` (3600 s). Reuse the token, renew it at half the lease, and log in again when a reply has `rspCode` -6.
+- Never put the password in a URL. The camera supports `user=..&password=..` but rejects passwords with characters such as `%` and `&` that way, however they are encoded. Seen on the real camera.
 - `PtzCtrl`: `Up`, `Down`, `Left`, `Right`, `ZoomInc`, `ZoomDec`, `Stop`. Movement continues until `Stop`.
 - `GetMdState`: `value.state` is 1 during motion.
-- `Snap`: GET with `channel=0` and a random `rs`. Returns a JPEG, or JSON on error, so check for the `FF D8` header.
+- `Snap`: GET with `channel=0`, a random `rs` and the token. Returns a JPEG, or JSON on error, so check for the `FF D8` header.
 
 Streams:
 
-- Default: `http://CAM_HOST/flv?port=1935&app=bcs&stream=channel0_main.bcs&user=..&password=..`
-- Low bandwidth: `channel0_sub.bcs`
-- Fallback: `rtsp://USER:PASS@CAM_IP:554/h264Preview_01_main`
+- `http://CAM_HOST/flv?port=1935&app=bcs&stream=channel0_main.bcs&token=..`, HTTP-FLV. Low bandwidth: `channel0_sub.bcs`.
+- The camera checks the token only when a stream starts. A running stream outlives its token.
+- go2rtc's config is fixed at start and a token is not, so go2rtc does not connect to the camera. The app serves both streams on a loopback port and fetches them from the camera with a fresh token. go2rtc never learns the password.
+- `STREAM_URL` bypasses this and gives go2rtc a URL directly, for example `rtsp://USER:PASS@CAM_IP:554/h264Preview_01_main`. RTSP works with any password, URL-encoded.
 
-HTTP, RTMP and RTSP must be enabled in the camera's server settings.
+HTTP and RTMP must be enabled in the camera's server settings.
 
 ## go2rtc
 
@@ -183,7 +186,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 
 - Unit test the alert timing and the PTZ stop logic with a fake clock (`testing/synctest`).
 - Integration test against a fake camera (`httptest`) that serves the API, a JPEG and a test stream from ffmpeg. Never use the real camera or Telegram in automated tests.
-- Include a password with special characters, such as `p&s$ {x}`.
+- Include a password with special characters, such as `p&s$ {x}`. The fake camera refuses a login in the URL, like the real one.
 - Check that go2rtc's ports are bound to `127.0.0.1` and that `/live/api/config` returns 404.
 
 ## Not yet verified on real hardware
@@ -191,14 +194,14 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 Update this list as each one is confirmed:
 
 - [x] First `tsnet` login by link, HTTPS certificate, the page at `https://judasz.<tailnet>.ts.net`, in the container
-- [ ] The camera's LAN is shared with the tailnet and reachable from the Docker host
-- [ ] Finding the camera: a real Reolink answers a request without login as the search expects
-- [ ] HTTP-FLV stream plays, with sound
+- [x] The camera's LAN is shared with the tailnet and reachable from the Docker host
+- [x] Finding the camera: a real Reolink answers a request without login as the search expects
+- [ ] HTTP-FLV stream plays in the browser, with sound (go2rtc reads it: H.264 2560x1920 and AAC)
 - [ ] PTZ and zoom commands, and that zoom speed 32 is usable when held
-- [ ] `GetMdState` and `Snap`
+- [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
 - [ ] Telegram photo delivery, and the Keep button with the real Telegram
-- [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop
-- [ ] How much load a recording puts on the router at the camera, and how big the clips are
+- [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop (a clip is written and ffprobe reads it)
+- [ ] How much load a recording puts on the router at the camera. Clips are about 0.5 MB per second
 - [ ] Playback on the phone. iPhones need iOS 17.1 or later for MSE
 - [ ] The router at the camera keeps up with the main stream

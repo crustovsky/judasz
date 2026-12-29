@@ -40,6 +40,8 @@ const (
 // the stream.
 type fakeCamera struct {
 	mu      sync.Mutex
+	token   string // changed by a test to imitate a camera restart
+	logins  int
 	ops     []string
 	motion  bool
 	badSnap bool
@@ -48,9 +50,10 @@ type fakeCamera struct {
 
 func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
-	loggedIn := q.Get("user") == "admin" && q.Get("password") == testPass
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	// Like the real camera, refuse a login in the URL.
+	loggedIn := q.Get("token") == f.token && !q.Has("password")
 
 	switch {
 	case r.URL.Path == "/flv" && loggedIn && q.Get("app") == "bcs" && strings.HasPrefix(q.Get("stream"), "channel0_"):
@@ -66,6 +69,19 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 
 	case r.URL.Path != "/cgi-bin/api.cgi":
 		http.NotFound(w, r)
+
+	case q.Get("cmd") == "Login" && r.Method == "POST":
+		var body []struct {
+			Param struct {
+				User struct{ UserName, Password string }
+			}
+		}
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Param.User.UserName != "admin" || body[0].Param.User.Password != testPass {
+			io.WriteString(w, `[{"cmd":"Login","code":1,"error":{"detail":"login failed","rspCode":-7}}]`)
+			return
+		}
+		f.logins++
+		fmt.Fprintf(w, `[{"cmd":"Login","code":0,"value":{"Token":{"leaseTime":3600,"name":%q}}}]`, f.token)
 
 	case !loggedIn:
 		io.WriteString(w, `[{"cmd":"`+q.Get("cmd")+`","code":1,"error":{"detail":"please login first","rspCode":-6}}]`)
@@ -241,7 +257,7 @@ func TestIntegration(t *testing.T) {
 
 	var still bytes.Buffer
 	jpeg.Encode(&still, image.NewGray(image.Rect(0, 0, 2560, 1920)), nil)
-	fake := &fakeCamera{still: still.Bytes()}
+	fake := &fakeCamera{token: "tok&1", still: still.Bytes()}
 	camSrv := httptest.NewServer(fake)
 	defer camSrv.Close()
 	tgFake := &fakeTelegram{}
@@ -253,8 +269,11 @@ func TestIntegration(t *testing.T) {
 	cam := newCamera(strings.TrimPrefix(camSrv.URL, "http://"), "admin", testPass)
 	tg := &telegram{tgSrv.URL + "/bot" + testToken, "42", http.DefaultClient}
 
-	go2rtcAddr, go2rtcExit, err := startGo2rtc(ctx, t.TempDir(),
-		map[string]string{"cam": cam.streamURL("main"), "cam_sub": cam.streamURL("sub")})
+	streams, err := cam.serveStreams(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	go2rtcAddr, go2rtcExit, err := startGo2rtc(ctx, t.TempDir(), streams)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -426,10 +445,24 @@ func TestIntegration(t *testing.T) {
 		}
 		fake.set(func() { fake.badSnap = false })
 
+		// A restarted camera forgets the token: log in again, unnoticed.
+		fake.set(func() { fake.token = "tok&2" })
+		if _, err := cam.motion(ctx); err != nil {
+			t.Errorf("after the token went stale: %v", err)
+		}
+		if _, err := cam.snap(ctx); err != nil {
+			t.Errorf("snap after the token went stale: %v", err)
+		}
+		fake.set(func() {
+			if fake.logins != 2 {
+				t.Errorf("%d logins, want 2: the token must be reused", fake.logins)
+			}
+		})
+
 		// Errors must not carry the URL: wrong login, camera gone, bad host.
 		wrong := newCamera(cam.host, "admin", testPass+"!")
 		_, err := wrong.motion(ctx)
-		if err == nil || !strings.Contains(err.Error(), "please login first") {
+		if err == nil || !strings.Contains(err.Error(), "login failed") {
 			t.Errorf("code 1 with HTTP 200 was not an error: %v", err)
 		}
 		for _, host := range []string{"127.0.0.1:1", "bad host"} {
@@ -450,7 +483,7 @@ func TestIntegration(t *testing.T) {
 		other, _ := net.Listen("tcp", "127.0.0.2:0")
 		defer other.Close()
 		go http.Serve(other, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if r.URL.Query().Has("password") {
+			if body, _ := io.ReadAll(r.Body); strings.Contains(r.URL.RawQuery+string(body), "password") {
 				leaked.Store(true)
 			}
 			io.WriteString(w, "<html>a router</html>")
@@ -772,7 +805,7 @@ func TestDemo(t *testing.T) {
 	}
 	var still bytes.Buffer
 	jpeg.Encode(&still, image.NewGray(image.Rect(0, 0, 2560, 1920)), nil)
-	camSrv := httptest.NewServer(&fakeCamera{still: still.Bytes(), motion: true})
+	camSrv := httptest.NewServer(&fakeCamera{token: "tok&1", still: still.Bytes(), motion: true})
 	defer camSrv.Close()
 	env := map[string]string{
 		"LISTEN": addr, "STATE_DIRECTORY": t.TempDir(), "RECORD_DIR": t.TempDir(),

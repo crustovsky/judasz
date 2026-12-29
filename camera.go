@@ -8,28 +8,30 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"net"
 	"net/http"
 	"net/url"
 	"strconv"
-	"strings"
+	"sync"
 	"time"
 )
 
-// camera talks to the Reolink HTTP API. Every request URL carries the
-// password, so errors leave this file only after passing through scrub.
+// camera talks to the Reolink HTTP API. The password is sent once, in the
+// body of a Login request, and every other request carries the session token
+// that comes back. The camera refuses some passwords when they are put in the
+// URL, so they never are. Token URLs are secret too: errors leave this file
+// only after passing through scrub.
 type camera struct {
 	host, user, pass string
 	hc               *http.Client
+
+	mu       sync.Mutex
+	token    string
+	tokenEnd time.Time
 }
 
 func newCamera(host, user, pass string) *camera {
-	return &camera{host, user, pass, &http.Client{Timeout: 5 * time.Second}}
-}
-
-// esc is url.QueryEscape with %20 for a space. Not every camera firmware
-// decodes "+".
-func esc(s string) string {
-	return strings.ReplaceAll(url.QueryEscape(s), "+", "%20")
+	return &camera{host: host, user: user, pass: pass, hc: &http.Client{Timeout: 5 * time.Second}}
 }
 
 // scrub drops the URL that net/http puts into its error messages.
@@ -41,21 +43,26 @@ func scrub(err error) error {
 	return err
 }
 
-func (c *camera) apiURL(cmd, extra string) string {
-	return "http://" + c.host + "/cgi-bin/api.cgi?cmd=" + cmd + extra +
-		"&user=" + esc(c.user) + "&password=" + esc(c.pass)
+// errLogin is the camera's "please login first": the token is no longer good.
+const errLogin = -6
+
+type camError struct {
+	cmd, detail string
+	code        int
 }
 
-// streamURL is the HTTP-FLV address of the main or sub stream.
-func (c *camera) streamURL(name string) string {
-	return "http://" + c.host + "/flv?port=1935&app=bcs&stream=channel0_" + name + ".bcs" +
-		"&user=" + esc(c.user) + "&password=" + esc(c.pass)
+func (e *camError) Error() string {
+	return fmt.Sprintf("camera: %s failed: %s (%d)", e.cmd, e.detail, e.code)
 }
 
-// call runs one API command and returns its "value" object.
-func (c *camera) call(ctx context.Context, cmd string, param map[string]any) (json.RawMessage, error) {
+// post sends one API command and returns its "value" object.
+func (c *camera) post(ctx context.Context, cmd, token string, param map[string]any) (json.RawMessage, error) {
 	body, _ := json.Marshal([]map[string]any{{"cmd": cmd, "action": 0, "param": param}})
-	req, err := http.NewRequestWithContext(ctx, "POST", c.apiURL(cmd, ""), bytes.NewReader(body))
+	u := "http://" + c.host + "/cgi-bin/api.cgi?cmd=" + cmd
+	if token != "" {
+		u += "&token=" + url.QueryEscape(token)
+	}
+	req, err := http.NewRequestWithContext(ctx, "POST", u, bytes.NewReader(body))
 	if err != nil {
 		return nil, errors.New("bad camera address")
 	}
@@ -80,9 +87,116 @@ func (c *camera) call(ctx context.Context, cmd string, param map[string]any) (js
 		return nil, errors.New("camera: unreadable reply")
 	}
 	if r := reply[0]; r.Code != 0 {
-		return nil, fmt.Errorf("camera: %s failed: %s (%d)", cmd, r.Error.Detail, r.Error.RspCode)
+		return nil, &camError{cmd, r.Error.Detail, r.Error.RspCode}
 	}
 	return reply[0].Value, nil
+}
+
+// login returns a session token, a cached one while it is fresh.
+func (c *camera) login(ctx context.Context) (string, error) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.token != "" && time.Now().Before(c.tokenEnd) {
+		return c.token, nil
+	}
+	v, err := c.post(ctx, "Login", "", map[string]any{
+		"User": map[string]any{"Version": "0", "userName": c.user, "password": c.pass}})
+	if err != nil {
+		return "", err
+	}
+	var val struct {
+		Token struct {
+			Name      string `json:"name"`
+			LeaseTime int    `json:"leaseTime"`
+		}
+	}
+	if err := json.Unmarshal(v, &val); err != nil || val.Token.Name == "" {
+		return "", errors.New("camera: unreadable login reply")
+	}
+	// Renew at half the lease, long before the camera drops the token.
+	c.token, c.tokenEnd = val.Token.Name, time.Now().Add(time.Duration(val.Token.LeaseTime)*time.Second/2)
+	return c.token, nil
+}
+
+// forget drops a token that the camera no longer accepts.
+func (c *camera) forget(token string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.token == token {
+		c.token = ""
+	}
+}
+
+// call runs one API command, logging in again if the token has gone stale,
+// as it does when the camera restarts.
+func (c *camera) call(ctx context.Context, cmd string, param map[string]any) (json.RawMessage, error) {
+	for try := 0; ; try++ {
+		token, err := c.login(ctx)
+		if err != nil {
+			return nil, err
+		}
+		v, err := c.post(ctx, cmd, token, param)
+		var ce *camError
+		if errors.As(err, &ce) && ce.code == errLogin && try == 0 {
+			c.forget(token)
+			continue
+		}
+		return v, err
+	}
+}
+
+// get fetches a camera URL with the token added. The caller closes the body.
+func (c *camera) get(ctx context.Context, pathAndQuery string) (*http.Response, string, error) {
+	token, err := c.login(ctx)
+	if err != nil {
+		return nil, "", err
+	}
+	req, err := http.NewRequestWithContext(ctx, "GET", "http://"+c.host+pathAndQuery+"&token="+url.QueryEscape(token), nil)
+	if err != nil {
+		return nil, "", errors.New("bad camera address")
+	}
+	// No client timeout: a video stream has no end, and a full-size still
+	// over a slow link may need longer than an API call. The context bounds it.
+	resp, err := (&http.Client{Transport: c.hc.Transport}).Do(req)
+	return resp, token, scrub(err)
+}
+
+// serveStreams offers the camera's HTTP-FLV streams on a loopback port, as
+// /main and /sub, and returns their addresses for go2rtc. This way go2rtc
+// never learns the password, and each connection gets a fresh token. The
+// camera checks the token only when a stream starts.
+func (c *camera) serveStreams(ctx context.Context) (map[string]string, error) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		return nil, err
+	}
+	context.AfterFunc(ctx, func() { ln.Close() })
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /{name}", func(w http.ResponseWriter, r *http.Request) {
+		name := r.PathValue("name")
+		if name != "main" && name != "sub" {
+			http.NotFound(w, r)
+			return
+		}
+		resp, token, err := c.get(r.Context(), "/flv?port=1935&app=bcs&stream=channel0_"+name+".bcs")
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusBadGateway)
+			return
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			c.forget(token)
+			http.Error(w, fmt.Sprintf("camera: HTTP %d", resp.StatusCode), http.StatusBadGateway)
+			return
+		}
+		w.Header().Set("Content-Type", "video/x-flv")
+		if n, _ := io.Copy(w, resp.Body); n == 0 {
+			c.forget(token)
+		}
+	})
+	go http.Serve(ln, mux)
+	base := "http://" + ln.Addr().String()
+	return map[string]string{"cam": base + "/main", "cam_sub": base + "/sub"}, nil
 }
 
 // ptz starts a movement, or ends it with op "Stop".
@@ -114,16 +228,9 @@ func (c *camera) motion(ctx context.Context) (bool, error) {
 func (c *camera) snap(ctx context.Context) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(ctx, 10*time.Second)
 	defer cancel()
-	u := c.apiURL("Snap", "&channel=0&rs="+strconv.FormatUint(rand.Uint64(), 36))
-	req, err := http.NewRequestWithContext(ctx, "GET", u, nil)
+	resp, token, err := c.get(ctx, "/cgi-bin/api.cgi?cmd=Snap&channel=0&rs="+strconv.FormatUint(rand.Uint64(), 36))
 	if err != nil {
-		return nil, errors.New("bad camera address")
-	}
-	// No client timeout here: a full-size still over a slow link may need
-	// longer than an API call. The context above bounds it.
-	resp, err := (&http.Client{Transport: c.hc.Transport}).Do(req)
-	if err != nil {
-		return nil, scrub(err)
+		return nil, err
 	}
 	defer resp.Body.Close()
 	img, err := io.ReadAll(io.LimitReader(resp.Body, 16<<20))
@@ -131,7 +238,9 @@ func (c *camera) snap(ctx context.Context) ([]byte, error) {
 		return nil, scrub(err)
 	}
 	// On failure the camera answers 200 with a JSON error instead of a JPEG.
+	// A stale token is one cause, so the next request logs in again.
 	if !bytes.HasPrefix(img, []byte{0xFF, 0xD8}) {
+		c.forget(token)
 		return nil, errors.New("camera: snapshot is not a JPEG")
 	}
 	return img, nil
