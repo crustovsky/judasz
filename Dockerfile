@@ -14,6 +14,8 @@ RUN --mount=type=cache,target=/root/.cache/go-build \
 FROM gcr.io/distroless/static-debian13:nonroot
 COPY --from=build /judasz /judasz
 COPY --from=build --chmod=1777 /state /state
+# The image carries go2rtc and Tailscale code, so their licences come along.
+COPY licenses /licenses
 ENV STATE_DIRECTORY=/state
 VOLUME /state
 ENTRYPOINT ["/judasz"]

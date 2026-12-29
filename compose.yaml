@@ -2,8 +2,9 @@
 # All settings and secrets come from .env, see .env.example.
 services:
   judasz:
+    # `docker compose pull` gets the published image, `up --build` builds it here.
     build: .
-    image: judasz
+    image: ghcr.io/crustovsky/judasz
     container_name: judasz
     restart: unless-stopped
     # Runs as you, so the recordings on the host are yours to open and delete.

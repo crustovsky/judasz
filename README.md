@@ -40,9 +40,12 @@ It never listens on your LAN or the internet, and it does not use Tailscale Funn
 git clone https://github.com/crustovsky/judasz
 cd judasz
 cp .env.example .env        # fill in the camera login, and Telegram if wanted
-docker compose up -d --build
+docker compose pull          # the published image, x86-64
+docker compose up -d
 docker compose logs -f
 ```
+
+To build the image yourself instead of pulling it, run `docker compose up -d --build`.
 
 On the first start the logs show a login link. Open it and approve the device; it joins your tailnet as `judasz`. Then open `https://judasz.<your-tailnet>.ts.net`.
 
@@ -50,11 +53,11 @@ If `CAM_HOST` is empty, Judasz searches the networks your subnet routers share a
 
 The search sends the camera login, over plain HTTP, to any device on those networks that answers like a Reolink camera. If the camera has a fixed address, putting it in `CAM_HOST` avoids that.
 
-The image builds for x86-64 machines only for now.
+The image is for x86-64 machines only for now.
 
 Recordings go to `./recordings`, or to the folder in `RECORD_DIR`. The folder must exist and belong to the user the container runs as.
 
-To update: `git pull && docker compose up -d --build`.
+To update: `git pull && docker compose pull && docker compose up -d`.
 
 ## Settings
 
@@ -82,6 +85,8 @@ The design, the rules it follows and what has been verified on real hardware are
 
 - [go2rtc](https://github.com/AlexxIT/go2rtc) (MIT) for streaming
 - [tsnet](https://tailscale.com/kb/1244/tsnet) (BSD-3-Clause) for the tailnet connection
+
+Their licences are in [licenses/](licenses) and in the image.
 
 ## License
 

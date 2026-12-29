@@ -28,7 +28,7 @@ docker compose logs -f      # first start: shows the tailnet login link
 
 - First start: open the login link from the logs and approve the device. No auth key is involved. The identity is kept in the `state` volume.
 - Clips go to `./recordings` on the host, or to `RECORD_DIR`. The folder must exist and belong to the user the container runs as.
-- The image is built locally, so image updaters skip it. Update with `git pull && docker compose up -d --build`.
+- `docker compose up -d --build` builds the image here. A version tag (`v*`) makes GitHub build it and push it to `ghcr.io`, which `docker compose pull` fetches. `.github/workflows/test.yml` runs the tests on every push.
 
 ## Develop
 
