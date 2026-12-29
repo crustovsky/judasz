@@ -174,7 +174,7 @@ function release() {
 	const {press} = held;
 	held = null;
 	for (const b of document.querySelectorAll('.held')) b.classList.remove('held');
-	send('Stop', press).catch(() => {}); // the server stops by itself if this is lost
+	send('Stop', press).catch(() => {}).then(showZoom); // the server stops by itself if this is lost
 }
 
 for (const b of document.querySelectorAll('[data-op]')) {
@@ -207,6 +207,36 @@ addEventListener('blur', release);
 addEventListener('pagehide', release);
 document.addEventListener('visibilitychange', () => document.hidden && release());
 
+// The zoom slider. It follows the camera, also when the buttons, a saved
+// position or someone else zooms, except while it is being dragged.
+const zoomLevel = $('zoomlevel');
+let zoomTouched = 0;
+
+async function showZoom() {
+	if (document.hidden || held || Date.now() - zoomTouched < 3000) return;
+	try {
+		const res = await fetch('api/zoom');
+		if (!res.ok) return;
+		const {pos, max} = await res.json();
+		if (held || Date.now() - zoomTouched < 3000) return;
+		zoomLevel.max = max;
+		zoomLevel.value = pos;
+	} catch {}
+}
+
+zoomLevel.oninput = () => zoomTouched = Date.now();
+zoomLevel.onchange = async () => {
+	zoomTouched = Date.now();
+	try {
+		const res = await fetch('api/zoom', {method: 'POST', body: new URLSearchParams({pos: zoomLevel.value})});
+		if (!res.ok) throw new Error(await res.text());
+	} catch (err) {
+		flash('Camera did not zoom: ' + err.message.trim());
+		zoomTouched = 0;
+		showZoom();
+	}
+};
+
 // Motion snapshots and camera health.
 
 let shown = '';
@@ -225,6 +255,7 @@ async function refresh() {
 	$('quality').hidden = !state.sub;
 	showRecordings(state);
 	showPresets(state.presets || []);
+	showZoom();
 
 	const ids = state.events.map(e => e.id).join();
 	if (ids === shown) return;

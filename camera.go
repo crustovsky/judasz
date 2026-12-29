@@ -261,6 +261,33 @@ func (c *camera) toPreset(ctx context.Context, id int) error {
 	return err
 }
 
+const maxZoom = 32
+
+// zoom reads the zoom level, 0 (wide) to maxZoom.
+func (c *camera) zoom(ctx context.Context) (int, error) {
+	v, err := c.call(ctx, "GetZoomFocus", map[string]any{"channel": 0})
+	if err != nil {
+		return 0, err
+	}
+	var val struct {
+		ZoomFocus struct {
+			Zoom struct{ Pos *int }
+		}
+	}
+	if err := json.Unmarshal(v, &val); err != nil || val.ZoomFocus.Zoom.Pos == nil {
+		return 0, errors.New("camera: unreadable zoom level")
+	}
+	return *val.ZoomFocus.Zoom.Pos, nil
+}
+
+// zoomTo starts zooming to a level. The camera stops there itself and then
+// focuses.
+func (c *camera) zoomTo(ctx context.Context, pos int) error {
+	_, err := c.call(ctx, "StartZoomFocus", map[string]any{
+		"ZoomFocus": map[string]any{"channel": 0, "op": "ZoomPos", "pos": pos}})
+	return err
+}
+
 // motion reports whether the camera sees motion right now.
 func (c *camera) motion(ctx context.Context) (bool, error) {
 	v, err := c.call(ctx, "GetMdState", map[string]any{"channel": 0})

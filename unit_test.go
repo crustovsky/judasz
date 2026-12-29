@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -36,6 +37,10 @@ func (f *fakePTZ) toPreset(ctx context.Context, id int) error {
 	return f.ptz(ctx, "ToPos")
 }
 
+func (f *fakePTZ) zoomTo(ctx context.Context, pos int) error {
+	return f.ptz(ctx, "Zoom"+strconv.Itoa(pos))
+}
+
 func (f *fakePTZ) take() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -50,7 +55,7 @@ func moverTest(t *testing.T, fail map[string]int, fn func(ctx context.Context, m
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cam := &fakePTZ{fail: fail}
-		m := newMover(cam.ptz, cam.toPreset)
+		m := newMover(cam.ptz, cam.toPreset, cam.zoomTo)
 		done := make(chan struct{})
 		go func() { m.run(ctx); close(done) }()
 		synctest.Wait()
@@ -195,6 +200,35 @@ func TestPresetGivesWayToAButton(t *testing.T) {
 		// Shutdown stops the camera.
 		cancel()
 		expect(t, cam, "Stop")
+	})
+}
+
+func TestZoomToALevel(t *testing.T) {
+	moverTest(t, map[string]int{"Zoom9": 1}, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		// The camera ends this move itself: no Stop, but motion is ignored
+		// while it zooms and focuses.
+		time.Sleep(time.Minute)
+		if err := m.zoomTo(ctx, 20); err != nil {
+			t.Fatal(err)
+		}
+		expect(t, cam, "Zoom20")
+		if !m.settling() {
+			t.Fatal("not settling after a zoom")
+		}
+		time.Sleep(time.Minute)
+		expect(t, cam, "")
+		// It takes over from a held button and from a move to a preset.
+		m.hold(ctx, "Left", "a")
+		m.zoomTo(ctx, 5)
+		expect(t, cam, "Left Stop Zoom5")
+		m.goTo(ctx, 3, "Left")
+		m.zoomTo(ctx, 6)
+		time.Sleep(time.Minute)
+		expect(t, cam, "ToPos Stop Zoom6")
+		if err := m.zoomTo(ctx, 9); err == nil {
+			t.Fatal("no error")
+		}
+		cam.take()
 	})
 }
 

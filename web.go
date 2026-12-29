@@ -17,9 +17,9 @@ import (
 var staticFiles embed.FS
 
 // newHandler builds the whole site. live serves /live/, the go2rtc proxy.
-// hasSub tells the page that a low bandwidth stream exists. rec is nil when
+// zoom reads the camera's zoom level. hasSub tells the page that a low bandwidth stream exists. rec is nil when
 // recording is off.
-func newHandler(m *mover, w *watcher, rec *recorder, presets *presetStore, live http.Handler, hasSub bool) http.Handler {
+func newHandler(m *mover, zoom func(context.Context) (int, error), w *watcher, rec *recorder, presets *presetStore, live http.Handler, hasSub bool) http.Handler {
 	mux := http.NewServeMux()
 
 	static, _ := fs.Sub(staticFiles, "static")
@@ -51,6 +51,33 @@ func newHandler(m *mover, w *watcher, rec *recorder, presets *presetStore, live 
 			err = m.hold(ctx, op, press)
 		}
 		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
+	})
+
+	// The zoom level: GET reads it from the camera, POST with pos sets it.
+	mux.HandleFunc("GET /api/zoom", func(rw http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		pos, err := zoom(ctx)
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		rw.Header().Set("Cache-Control", "no-store")
+		json.NewEncoder(rw).Encode(map[string]int{"pos": pos, "max": maxZoom})
+	})
+	mux.HandleFunc("POST /api/zoom", func(rw http.ResponseWriter, r *http.Request) {
+		pos, err := strconv.Atoi(r.FormValue("pos"))
+		if err != nil || pos < 0 || pos > maxZoom {
+			http.Error(rw, "bad request", http.StatusBadRequest)
+			return
+		}
+		ctx, cancel := context.WithTimeout(r.Context(), 4*time.Second)
+		defer cancel()
+		if err := m.zoomTo(ctx, pos); err != nil {
 			http.Error(rw, err.Error(), http.StatusBadGateway)
 			return
 		}

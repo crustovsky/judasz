@@ -44,6 +44,7 @@ type fakeCamera struct {
 	logins  int
 	ops     []string
 	presets map[int]string // id -> name, as stored in the camera
+	zoom    int
 	motion  bool
 	badSnap bool
 	still   []byte
@@ -107,9 +108,13 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 					ID, Enable int
 					Name       string
 				}
+				ZoomFocus *struct {
+					Op  string
+					Pos int
+				}
 			}
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo" && body[0].Cmd != "SetPtzPreset") {
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo" && body[0].Cmd != "SetPtzPreset" && body[0].Cmd != "StartZoomFocus") {
 			io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
 			return
 		}
@@ -136,6 +141,17 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				delete(f.presets, p.ID)
 			}
 			io.WriteString(w, `[{"cmd":"SetPtzPreset","code":0,"value":{"rspCode":200}}]`)
+		case "GetZoomFocus":
+			fmt.Fprintf(w, `[{"cmd":"GetZoomFocus","code":0,"value":{"ZoomFocus":{"channel":0,"focus":{"pos":142},"zoom":{"pos":%d}}}}]`, f.zoom)
+		case "StartZoomFocus":
+			z := body[0].Param.ZoomFocus
+			if z == nil || z.Op != "ZoomPos" || z.Pos < 0 || z.Pos > maxZoom {
+				io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
+				return
+			}
+			f.zoom = z.Pos
+			f.ops = append(f.ops, "Zoom"+strconv.Itoa(z.Pos))
+			io.WriteString(w, `[{"cmd":"StartZoomFocus","code":0,"value":{"rspCode":200}}]`)
 		case "PtzCtrl":
 			if body[0].Param.Op == "ToPos" {
 				if _, ok := f.presets[body[0].Param.ID]; !ok {
@@ -324,13 +340,13 @@ func TestIntegration(t *testing.T) {
 	go rec.cleanup(ctx)
 	go tg.listen(ctx, rec.keep)
 
-	m := newMover(cam.ptz, cam.toPreset)
+	m := newMover(cam.ptz, cam.toPreset, cam.zoomTo)
 	go m.run(ctx)
 	presets := &presetStore{path: filepath.Join(t.TempDir(), "presets.json"), cam: cam, m: m}
 	w := &watcher{motion: cam.motion, snap: cam.snap, tg: tg, rec: rec, pageURL: "https://judasz.example",
 		settling: func() bool { return false }} // the real rule is covered by the unit tests
 	go w.run(ctx)
-	site := httptest.NewServer(newHandler(m, w, rec, presets, liveProxy(go2rtcAddr), true))
+	site := httptest.NewServer(newHandler(m, cam.zoom, w, rec, presets, liveProxy(go2rtcAddr), true))
 	defer site.Close()
 	siteHost := strings.TrimPrefix(site.URL, "http://")
 
@@ -669,6 +685,33 @@ func TestIntegration(t *testing.T) {
 				t.Errorf("camera still holds %v", fake.presets)
 			}
 		})
+	})
+
+	t.Run("zoom slider", func(t *testing.T) {
+		zoom := func(pos string) int {
+			resp, err := http.PostForm(site.URL+"/api/zoom", url.Values{"pos": {pos}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+		before := ops()
+		// It takes over from a held button, which is stopped first.
+		ptz("Up", "z")
+		if code := zoom("17"); code != 204 || ops() != before+" Up Stop Zoom17" {
+			t.Errorf("zoom = %d, camera got %q", code, ops())
+		}
+		if code, body := get("/api/zoom"); code != 200 || strings.TrimSpace(string(body)) != `{"max":32,"pos":17}` {
+			t.Errorf("GET /api/zoom = %d %s", code, body)
+		}
+		for _, bad := range []string{"", "-1", "33", "x"} {
+			if code := zoom(bad); code != 400 {
+				t.Errorf("zoom %q = %d, want 400", bad, code)
+			}
+		}
+		ptz("Stop", "z")
+		zoom("0")
 	})
 
 	t.Run("motion alert and recording", func(t *testing.T) {

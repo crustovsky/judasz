@@ -124,6 +124,7 @@ The reply is an array. Success is `code == 0` in the first item, not just HTTP 2
 - Never put the password in a URL. The camera supports `user=..&password=..` but rejects passwords with characters such as `%` and `&` that way, however they are encoded. Seen on the real camera.
 - `PtzCtrl`: `Up`, `Down`, `Left`, `Right`, `ZoomInc`, `ZoomDec`, `Stop`. Movement continues until `Stop`.
 - `GetPtzPreset`, `SetPtzPreset`, and `PtzCtrl` with `op` `ToPos` and an `id`: 64 presets holding pan, tilt and zoom. Setting a preset again, even just to rename it, overwrites its position with the current view. Names are ASCII only. The camera does not report its position or when a move has ended, and has no calibration command (`PtzCheck` is not supported); it calibrates when it powers on.
+- `GetZoomFocus` returns the zoom level, 0 (wide) to 32. `StartZoomFocus` with `{"ZoomFocus": {"channel": 0, "op": "ZoomPos", "pos": N}}` zooms to a level: the camera gets there within about a second, stops by itself and then focuses for a few seconds.
 - `GetMdState`: `value.state` is 1 during motion.
 - `Snap`: GET with `channel=0`, a random `rs` and the token. Returns a JPEG, or JSON on error, so check for the `FF D8` header.
 
@@ -160,6 +161,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - Send PTZ commands one at a time, from one goroutine. Motion polling and snapshots run beside them, so a slow snapshot never delays a `Stop`.
 - Every press of a button has an id, sent with its repeats and its release. A repeat that arrives after its own release is dropped, otherwise the camera would start again and run until the timeout.
 - Arrow keys and `+`/`-` work on desktop.
+- The zoom slider sends a level when it is let go. That move ends by itself, so it needs no `Stop`, but it goes through the same goroutine, takes over from a held button or a move to a position, and counts as movement for motion events. The slider follows the camera's real level, read every few seconds.
 
 **Positions**
 - A position is a camera preset plus a name. The camera holds the view, `presets.json` in the state directory holds the name and the pan direction the view was reached with. Presets made elsewhere, such as in the Reolink app, are left alone and not listed.
@@ -208,7 +210,7 @@ Update this list as each one is confirmed:
 - [x] The camera's LAN is shared with the tailnet and reachable from the Docker host
 - [x] Finding the camera: a real Reolink answers a request without login as the search expects
 - [ ] HTTP-FLV stream: plays in a desktop browser, picture after about 2 s. Sound not yet listened to
-- [x] PTZ and zoom commands, from the page
+- [x] PTZ and zoom commands, from the page, including the zoom slider
 - [x] Saved positions: save, go, rename, delete, and arriving from the saved side
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)

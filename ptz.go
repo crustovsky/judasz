@@ -24,8 +24,12 @@ var ptzOps = map[string]bool{
 	"Up": true, "Down": true, "Left": true, "Right": true, "ZoomInc": true, "ZoomDec": true,
 }
 
+// zoomPos is the op of a request to zoom to a level. Not a camera PtzCtrl op.
+const zoomPos = "ZoomPos"
+
 type ptzRequest struct {
-	op    string // "" releases
+	op    string // "" releases, zoomPos zooms to pos
+	pos   int
 	press string // identifies one press of a button, from first hold to release
 
 	preset   int    // not 0: go to this preset instead
@@ -39,6 +43,7 @@ type ptzRequest struct {
 type mover struct {
 	ptz      func(ctx context.Context, op string) error
 	toPreset func(ctx context.Context, id int) error
+	zoom     func(ctx context.Context, pos int) error
 	reqs     chan ptzRequest
 
 	busy     atomic.Bool  // moving, or not yet confirmed stopped
@@ -46,8 +51,8 @@ type mover struct {
 	lastPan  atomic.Value // "Left" or "Right": how the camera last turned
 }
 
-func newMover(ptz func(ctx context.Context, op string) error, toPreset func(ctx context.Context, id int) error) *mover {
-	m := &mover{ptz: ptz, toPreset: toPreset, reqs: make(chan ptzRequest)}
+func newMover(ptz func(ctx context.Context, op string) error, toPreset func(ctx context.Context, id int) error, zoom func(ctx context.Context, pos int) error) *mover {
+	m := &mover{ptz: ptz, toPreset: toPreset, zoom: zoom, reqs: make(chan ptzRequest)}
 	m.lastPan.Store("Left")
 	return m
 }
@@ -60,6 +65,12 @@ func newMover(ptz func(ctx context.Context, op string) error, toPreset func(ctx 
 // go there, step past it, come back.
 func (m *mover) goTo(ctx context.Context, id int, approach string) error {
 	return m.do(ctx, ptzRequest{preset: id, approach: approach})
+}
+
+// zoomTo zooms to a level. The camera ends that move itself, so unlike a
+// held button it needs no Stop.
+func (m *mover) zoomTo(ctx context.Context, pos int) error {
+	return m.do(ctx, ptzRequest{op: zoomPos, pos: pos})
 }
 
 // panned is the direction of the last pan, to be stored with a new preset.
@@ -195,11 +206,21 @@ func (m *mover) run(ctx context.Context) {
 			}
 
 		case r := <-m.reqs:
-			// A button or another preset takes over from a preset move.
-			if seq.step != 0 && (r.preset != 0 || (r.op != "" && r.press != released)) {
+			// A button, the zoom slider or another preset takes over from
+			// a preset move.
+			if seq.step != 0 && (r.preset != 0 || r.op == zoomPos || (r.op != "" && r.press != released)) {
 				stop()
 			}
 			switch {
+			case r.op == zoomPos:
+				if current != "" {
+					stop()
+				}
+				c, cancel := context.WithTimeout(ctx, 3*time.Second)
+				err := m.zoom(c, r.pos)
+				cancel()
+				m.lastUsed.Store(time.Now().UnixNano())
+				r.reply <- err
 			case r.preset != 0:
 				if current != "" {
 					stop()
