@@ -92,7 +92,7 @@ function retry() {
 	if (++fails >= 2 && quality === 'cam' && !$('quality').hidden) {
 		fails = 0;
 		$('quality').onclick();
-		flash('HD keeps stopping, the connection may be too slow. Switched to SD');
+		flash('HD keeps stopping, the connection may be too slow. Switched to SD', true);
 	} else play(true);
 }
 
@@ -108,7 +108,7 @@ setInterval(() => {
 		frozenFor = 0;
 		if (quality === 'cam' && !$('quality').hidden) {
 			$('quality').onclick();
-			flash('This device cannot keep up with HD. Switched to SD');
+			flash('This device cannot keep up with HD. Switched to SD', true);
 		} else v.currentTime = live - 1;
 		return;
 	}
@@ -147,14 +147,17 @@ $('fullscreen').onclick = () => {
 // camera's health.
 let cameraError = '', flashUntil = 0;
 
-function notice(text) {
+function notice(text, info) {
 	$('notice').textContent = text;
 	$('notice').hidden = !text;
+	$('notice').classList.toggle('info', !!info);
 }
 
-function flash(text) {
+// flash shows an error in red, or with info set a plain message in the
+// accent colour, such as where the camera is moving to.
+function flash(text, info) {
 	flashUntil = Date.now() + 4000;
-	notice(text);
+	notice(text, info);
 	setTimeout(() => Date.now() >= flashUntil && notice(cameraError), 4100);
 }
 
@@ -323,7 +326,7 @@ let presetsShown = '';
 function preset(fields, done) {
 	return fetch('api/preset', {method: 'POST', body: new URLSearchParams(fields)}).then(async res => {
 		if (!res.ok) flash((await res.text()).trim() || 'Request failed');
-		else if (done) flash(done);
+		else if (done) flash(done, true);
 		refresh();
 	}, () => flash('Judasz is not answering'));
 }
