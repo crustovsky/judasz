@@ -40,7 +40,7 @@ It never listens on your LAN or the internet, and it does not use Tailscale Funn
 git clone https://github.com/crustovsky/judasz
 cd judasz
 cp .env.example .env        # fill in the camera login, and Telegram if wanted
-docker compose pull          # the published image, x86-64
+docker compose pull          # the published image, for x86-64 and arm64
 docker compose up -d
 docker compose logs -f
 ```
@@ -53,7 +53,7 @@ If `CAM_HOST` is empty, Judasz searches the networks your subnet routers share a
 
 The search sends the camera login, over plain HTTP, to any device on those networks that answers like a Reolink camera. If the camera has a fixed address, putting it in `CAM_HOST` avoids that.
 
-The image is for x86-64 machines only for now.
+The arm64 image (Raspberry Pi and the like) is built the same way as the x86-64 one, but has not been run on real hardware yet.
 
 Recordings go to `./recordings`, or to the folder in `RECORD_DIR`. The folder must exist and belong to the user the container runs as.
 
