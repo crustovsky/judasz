@@ -4,7 +4,9 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"io"
 	"io/fs"
+	"log"
 	"net/http"
 	"strconv"
 	"time"
@@ -65,6 +67,14 @@ func newHandler(m *mover, w *watcher, rec *recorder, live http.Handler, hasSub b
 			state["recording"] = map[string]any{"name": name, "manual": manual}
 		}
 		json.NewEncoder(rw).Encode(state)
+	})
+
+	// The page reports a failed stream here, with what its video element
+	// knows. The server cannot see that side otherwise.
+	mux.HandleFunc("POST /api/report", func(rw http.ResponseWriter, r *http.Request) {
+		text, _ := io.ReadAll(io.LimitReader(r.Body, 600))
+		log.Printf("page: %q", text)
+		rw.WriteHeader(http.StatusNoContent)
 	})
 
 	if rec != nil {

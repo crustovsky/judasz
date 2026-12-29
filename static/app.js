@@ -49,6 +49,12 @@ class JudaszVideo extends VideoRTC {
 	// reconnects on its own schedule. The message stays until video plays.
 	fail(text) {
 		this.failed = true;
+		const v = this.video, b = v.buffered, q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
+		fetch('api/report', {method: 'POST', keepalive: true, body: JSON.stringify({
+			text, quality, t: v.currentTime, buffered: b.length ? [b.start(0), b.end(b.length - 1)] : [],
+			ready: v.readyState, paused: v.paused, size: v.videoWidth + 'x' + v.videoHeight, error: v.error && v.error.message,
+			frames: q.totalVideoFrames, dropped: q.droppedVideoFrames, hidden: document.hidden, agent: navigator.userAgent,
+		})}).catch(() => {});
 		banner(text + '. Retrying', true);
 		if (this.ws) this.ws.close();
 	}
