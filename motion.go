@@ -12,6 +12,7 @@ import (
 
 const (
 	pollInterval  = 2 * time.Second
+	motionPolls   = 2 // polls in a row that must show motion to start an event
 	errorBackoff  = 30 * time.Second
 	alertCooldown = 120 * time.Second
 	eventQuiet    = 10 * time.Second // an event ends after this long without motion
@@ -59,6 +60,7 @@ type watcher struct {
 func (w *watcher) run(ctx context.Context) {
 	var (
 		inEvent                      bool
+		streak                       int // polls in a row with motion that counts
 		started, lastSeen, lastAlert time.Time
 	)
 	end := func() {
@@ -73,6 +75,13 @@ func (w *watcher) run(ctx context.Context) {
 		on, err := w.motion(ctx)
 		w.setCamErr(err)
 		now := time.Now()
+		// One poll with motion is often a flicker: a light, the infrared
+		// switching, a reflection.
+		if err == nil && on && !w.settling() {
+			streak++
+		} else {
+			streak = 0
+		}
 		switch {
 		case err != nil:
 			wait = errorBackoff
@@ -84,7 +93,7 @@ func (w *watcher) run(ctx context.Context) {
 			if now.Sub(lastSeen) >= eventQuiet || now.Sub(started) >= eventMaxLen {
 				end()
 			}
-		case on && !w.settling():
+		case streak >= motionPolls:
 			inEvent, started, lastSeen = true, now, now
 			var clip string
 			manual := false

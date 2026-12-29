@@ -172,7 +172,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 
 **Motion events and alerts**
 - Poll `GetMdState` every 2 s. After an error, wait 30 s.
-- Motion starts an event. It ends when there has been no motion for 10 s, or after 5 minutes. Lasting motion then starts the next event.
+- Motion on two polls in a row starts an event. One poll alone is usually a flicker: a light, the infrared switching, a reflection. The event ends when there has been no motion for 10 s, or after 5 minutes. Lasting motion then starts the next event.
 - Motion while the camera is being moved, and for 10 s afterwards, does not start an event.
 - Every event is recorded. An alert is sent for it unless one went out in the last 120 s.
 - The alert is a photo with the time and `PAGE_URL` as text, so it is a link. If the snapshot or photo fails, send text only.

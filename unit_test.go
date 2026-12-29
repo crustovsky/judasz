@@ -385,8 +385,8 @@ func (f *fakeAlerts) expectSent(t *testing.T, want ...string) {
 func TestLastingMotion(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
 		time.Sleep(11 * time.Minute)
-		f.expectSent(t, "photo@0s", "photo@5m2s", "photo@10m4s")
-		if want := []string{"start@0s", "stop@5m0s", "start@5m2s", "stop@10m2s", "start@10m4s"}; !slices.Equal(f.clips, want) {
+		f.expectSent(t, "photo@2s", "photo@5m4s", "photo@10m6s")
+		if want := []string{"start@2s", "stop@5m2s", "start@5m4s", "stop@10m4s", "start@10m6s"}; !slices.Equal(f.clips, want) {
 			t.Fatalf("clips %v, want %v", f.clips, want)
 		}
 		if events, _ := w.state(); len(events) != 3 || events[0].Time < events[2].Time {
@@ -405,13 +405,31 @@ func TestNoAlertWithoutMotion(t *testing.T) {
 	})
 }
 
+// Motion seen by one poll only is a flicker, not an event.
+func TestNoAlertForAFlicker(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
+		for range 5 {
+			time.Sleep(time.Second)
+			f.set(func() { f.motionOn = false })
+			time.Sleep(3 * time.Second)
+			f.set(func() { f.motionOn = true })
+		}
+		f.set(func() { f.motionOn = false })
+		time.Sleep(time.Minute)
+		f.expectSent(t)
+		if len(f.clips) != 0 {
+			t.Fatalf("clips %v, want none", f.clips)
+		}
+	})
+}
+
 func TestNoAlertWhileCameraMoves(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.settling = true, true }, func(f *fakeAlerts, w *watcher) {
 		time.Sleep(61 * time.Second)
 		f.expectSent(t)
 		f.set(func() { f.settling = false })
-		time.Sleep(2 * time.Second)
-		f.expectSent(t, "photo@1m2s")
+		time.Sleep(4 * time.Second)
+		f.expectSent(t, "photo@1m4s")
 	})
 }
 
@@ -433,14 +451,14 @@ func TestPollBacksOffAfterError(t *testing.T) {
 
 func TestAlertFallsBackToText(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.snapErr = true, errors.New("no jpeg") }, func(f *fakeAlerts, w *watcher) {
-		time.Sleep(time.Second)
-		f.expectSent(t, "text@0s")
+		time.Sleep(3 * time.Second)
+		f.expectSent(t, "text@2s")
 		if events, _ := w.state(); len(events) != 0 {
 			t.Fatal("an event without a snapshot was stored")
 		}
 		f.set(func() { f.snapErr, f.tgErr = nil, errors.New("telegram down") })
 		time.Sleep(6 * time.Minute)
-		f.expectSent(t, "text@0s", "text@5m2s")
+		f.expectSent(t, "text@2s", "text@5m4s")
 		if events, _ := w.state(); len(events) != 1 {
 			t.Fatal("the snapshot was not kept for the page")
 		}
@@ -463,12 +481,12 @@ func TestEventRecordsUntilMotionEnds(t *testing.T) {
 		time.Sleep(21 * time.Second)
 		f.set(func() { f.motionOn = false }) // last seen at 20s
 		time.Sleep(20 * time.Second)
-		f.set(func() { f.motionOn = true }) // seen again at 42s, inside the cooldown
+		f.set(func() { f.motionOn = true }) // seen again at 42s and 44s, inside the cooldown
 		time.Sleep(4 * time.Second)
 		f.set(func() { f.motionOn = false }) // last seen at 44s
 		time.Sleep(30 * time.Second)
-		f.expectSent(t, "photo@0s")
-		if want := []string{"start@0s", "stop@30s", "start@42s", "stop@54s"}; !slices.Equal(f.clips, want) {
+		f.expectSent(t, "photo@2s")
+		if want := []string{"start@2s", "stop@30s", "start@44s", "stop@54s"}; !slices.Equal(f.clips, want) {
 			t.Fatalf("clips %v, want %v", f.clips, want)
 		}
 		want := [][]button{
@@ -485,8 +503,8 @@ func TestEventRecordsUntilMotionEnds(t *testing.T) {
 // offers no Keep button. The event must not end the manual recording.
 func TestAlertDuringManualRecording(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.manualClip = true, "manual.mp4" }, func(f *fakeAlerts, w *watcher) {
-		time.Sleep(time.Second)
-		f.expectSent(t, "photo@0s")
+		time.Sleep(3 * time.Second)
+		f.expectSent(t, "photo@2s")
 		want := [][]button{{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/api/rec/manual.mp4"}}}
 		if !reflect.DeepEqual(f.buttons[0], want) || len(f.clips) != 0 {
 			t.Fatalf("buttons %v, clips %v", f.buttons[0], f.clips)
