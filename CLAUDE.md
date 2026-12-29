@@ -6,6 +6,8 @@ Web app for one Reolink E1 Zoom: live video, pan/tilt/zoom, Telegram motion aler
 
 Status: runs against the real camera. Some things are still unconfirmed, see the list at the end.
 
+`README.md` is for people who want to run it. This file is for working on it: the rules, the facts learned about the camera and go2rtc, and what is verified.
+
 ## Principles
 
 - Less is more. Prefer the smaller solution, the standard library and readable code.
@@ -215,7 +217,7 @@ Update this list as each one is confirmed:
 - [x] Saved positions: save, go, rename, delete, and arriving from the saved side
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
-- [ ] Telegram photo delivery, and the Keep button with the real Telegram
+- [x] Telegram photo delivery and the Live, Clip and Keep buttons with the real Telegram
 - [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop (a clip is written and ffprobe reads it)
 - [ ] How much load a recording puts on the router at the camera. Clips are about 0.5 MB per second
 - [ ] Playback on the phone. iPhones need iOS 17.1 or later for MSE
