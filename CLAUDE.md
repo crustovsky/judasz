@@ -38,6 +38,8 @@ go test ./...               # needs ffmpeg for the integration test
 JUDASZ_DEMO=127.0.0.1:8099 go test -run TestDemo -timeout 0   # the page, with a fake camera
 ```
 
+Changes reach `main` only through a pull request whose `test` run has passed; direct pushes are refused. No approval is needed, so the owner can merge their own. A release is a `v*` tag on `main`, pushed directly: tags cannot be moved or deleted afterwards.
+
 | File | Content |
 |---|---|
 | `main.go` | settings, log redaction, tsnet, wiring |
