@@ -40,7 +40,8 @@ JUDASZ_DEMO=127.0.0.1:8099 go test -run TestDemo -timeout 0   # the page, with a
 |---|---|
 | `main.go` | settings, log redaction, tsnet, wiring |
 | `camera.go` | Reolink API client |
-| `ptz.go` | movement and the guaranteed stop |
+| `ptz.go` | movement, the guaranteed stop, moves to a saved position |
+| `presets.go` | saved positions and their names |
 | `motion.go` | polling, motion events, alerts, snapshots |
 | `record.go` | clips: recording, keeping, cleanup |
 | `telegram.go` | sending alerts, receiving button presses |
@@ -122,6 +123,7 @@ The reply is an array. Success is `code == 0` in the first item, not just HTTP 2
 - `Login`: sent without a token, with `{"User": {"Version": "0", "userName": .., "password": ..}}` as `param`. Returns `Token.name` and `Token.leaseTime` (3600 s). Reuse the token, renew it at half the lease, and log in again when a reply has `rspCode` -6.
 - Never put the password in a URL. The camera supports `user=..&password=..` but rejects passwords with characters such as `%` and `&` that way, however they are encoded. Seen on the real camera.
 - `PtzCtrl`: `Up`, `Down`, `Left`, `Right`, `ZoomInc`, `ZoomDec`, `Stop`. Movement continues until `Stop`.
+- `GetPtzPreset`, `SetPtzPreset`, and `PtzCtrl` with `op` `ToPos` and an `id`: 64 presets holding pan, tilt and zoom. Setting a preset again, even just to rename it, overwrites its position with the current view. Names are ASCII only. The camera does not report its position or when a move has ended, and has no calibration command (`PtzCheck` is not supported); it calibrates when it powers on.
 - `GetMdState`: `value.state` is 1 during motion.
 - `Snap`: GET with `channel=0`, a random `rs` and the token. Returns a JPEG, or JSON on error, so check for the `FF D8` header.
 
@@ -159,6 +161,13 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - Every press of a button has an id, sent with its repeats and its release. A repeat that arrives after its own release is dropped, otherwise the camera would start again and run until the timeout.
 - Arrow keys and `+`/`-` work on desktop.
 
+**Positions**
+- A position is a camera preset plus a name. The camera holds the view, `presets.json` in the state directory holds the name and the pan direction the view was reached with. Presets made elsewhere, such as in the Reolink app, are left alone and not listed.
+- The pan gears have slack: the same preset shows a view about a tenth of the picture apart depending on the side it is approached from. Measured on the real camera. So a move to a position always ends in the direction it was saved with: go to the preset, wait 20 s (the slowest trip, there is no arrival signal), step 0.6 s past it, go again. Arriving this way was exact in every test, to the pixel at 640 wide.
+- A long pan into the end stop makes the camera lose count, and every position is then off by the same amount until it is powered off and on.
+- A button press during the move takes over. Motion is ignored during the move and for 10 s after, as with any movement.
+- Save, rename and delete are on the page. Renaming touches only the file.
+
 **Motion events and alerts**
 - Poll `GetMdState` every 2 s. After an error, wait 30 s.
 - Motion starts an event. It ends when there has been no motion for 10 s, or after 5 minutes. Lasting motion then starts the next event.
@@ -179,6 +188,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 **UI**
 - Video first, with large touch controls below it. Dark theme, fullscreen button, installable as a PWA.
 - A strip of the last 20 motion snapshots, held in memory only. The strip loads small thumbnails, the full picture opens on tap.
+- A list of saved positions: tap to go, Rename, Delete, and Save this view.
 - A list of clips with Play, Keep and Delete, and a player.
 - Show clearly when the stream or a command has failed.
 - A device that falls more than 8 s behind the live picture cannot decode HD fast enough. The page switches it to SD and says so.
@@ -199,6 +209,7 @@ Update this list as each one is confirmed:
 - [x] Finding the camera: a real Reolink answers a request without login as the search expects
 - [ ] HTTP-FLV stream: plays in a desktop browser, picture after about 2 s. Sound not yet listened to
 - [x] PTZ and zoom commands, from the page
+- [x] Saved positions: save, go, rename, delete, and arriving from the saved side
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
 - [ ] Telegram photo delivery, and the Keep button with the real Telegram

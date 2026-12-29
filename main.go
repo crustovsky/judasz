@@ -225,7 +225,11 @@ func run(env func(string) string) error {
 		return err
 	}
 
-	m := newMover(cam.ptz)
+	m := newMover(cam.ptz, cam.toPreset)
+	presets := &presetStore{path: filepath.Join(stateDir, "presets.json"), cam: cam, m: m}
+	if err := presets.load(); err != nil {
+		return fmt.Errorf("presets: %w", err)
+	}
 	w := &watcher{motion: cam.motion, snap: cam.snap, settling: m.settling, pageURL: pageURL}
 
 	// Recording is on when there is a place to put the clips.
@@ -278,7 +282,7 @@ func run(env func(string) string) error {
 		}
 	}()
 
-	site0 := newHandler(m, w, rec, liveProxy(go2rtcAddr), len(streams) > 1)
+	site0 := newHandler(m, w, rec, presets, liveProxy(go2rtcAddr), len(streams) > 1)
 	var ready http.Handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/live/api/ws" {
 			site0.ServeHTTP(rw, r)

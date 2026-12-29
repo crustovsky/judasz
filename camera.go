@@ -36,6 +36,9 @@ func newCamera(host, user, pass string) *camera {
 
 // scrub drops the URL that net/http puts into its error messages.
 func scrub(err error) error {
+	if errors.Is(err, context.DeadlineExceeded) {
+		return errors.New("the camera did not answer in time")
+	}
 	var ue *url.Error
 	if errors.As(err, &ue) {
 		return ue.Err
@@ -206,6 +209,55 @@ func (c *camera) ptz(ctx context.Context, op string) error {
 		param["speed"] = 32
 	}
 	_, err := c.call(ctx, "PtzCtrl", param)
+	return err
+}
+
+// A preset is a view the camera has stored: pan, tilt and zoom.
+type preset struct {
+	ID   int    `json:"id"`
+	Name string `json:"name"`
+}
+
+const maxPresets = 64
+
+// presets lists the stored views.
+func (c *camera) presets(ctx context.Context) ([]preset, error) {
+	v, err := c.call(ctx, "GetPtzPreset", map[string]any{"channel": 0})
+	if err != nil {
+		return nil, err
+	}
+	var val struct {
+		PtzPreset []struct {
+			preset
+			Enable int `json:"enable"`
+		}
+	}
+	if err := json.Unmarshal(v, &val); err != nil {
+		return nil, errors.New("camera: unreadable preset list")
+	}
+	list := []preset{}
+	for _, p := range val.PtzPreset {
+		if p.Enable == 1 {
+			list = append(list, p.preset)
+		}
+	}
+	return list, nil
+}
+
+// setPreset stores the current view under the id, or with on false frees it.
+func (c *camera) setPreset(ctx context.Context, id int, name string, on bool) error {
+	enable := 0
+	if on {
+		enable = 1
+	}
+	_, err := c.call(ctx, "SetPtzPreset", map[string]any{
+		"PtzPreset": map[string]any{"channel": 0, "enable": enable, "id": id, "name": name}})
+	return err
+}
+
+// toPreset starts the move to a stored view. The camera stops there itself.
+func (c *camera) toPreset(ctx context.Context, id int) error {
+	_, err := c.call(ctx, "PtzCtrl", map[string]any{"channel": 0, "op": "ToPos", "id": id, "speed": 32})
 	return err
 }
 

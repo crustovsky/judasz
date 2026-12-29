@@ -224,6 +224,7 @@ async function refresh() {
 	if (!state) return;
 	$('quality').hidden = !state.sub;
 	showRecordings(state);
+	showPresets(state.presets || []);
 
 	const ids = state.events.map(e => e.id).join();
 	if (ids === shown) return;
@@ -267,6 +268,47 @@ function post(url, op) {
 		if (!res.ok) flash((await res.text()).trim() || 'Request failed');
 		refresh();
 	}, () => flash('Judasz is not answering'));
+}
+
+// Positions: views the camera has stored, with names kept by Judasz.
+
+let presetsShown = '';
+
+function preset(fields, done) {
+	return fetch('api/preset', {method: 'POST', body: new URLSearchParams(fields)}).then(async res => {
+		if (!res.ok) flash((await res.text()).trim() || 'Request failed');
+		else if (done) flash(done);
+		refresh();
+	}, () => flash('Judasz is not answering'));
+}
+
+$('savepos').onclick = () => {
+	const name = prompt('Name for this view');
+	if (name) preset({op: 'save', name}, 'Saved');
+};
+
+function showPresets(list) {
+	const shown = JSON.stringify(list);
+	if (shown === presetsShown) return;
+	presetsShown = shown;
+	$('presets').replaceChildren(...list.map(p => {
+		const li = document.createElement('li');
+		const button = (text, action) => {
+			const b = document.createElement('button');
+			b.textContent = text;
+			b.onclick = action;
+			return b;
+		};
+		const go = button(p.name, () => preset({op: 'go', id: p.id}, 'Moving to ' + p.name));
+		go.className = 'go';
+		li.append(go,
+			button('Rename', () => {
+				const name = prompt('New name', p.name);
+				if (name && name !== p.name) preset({op: 'rename', id: p.id, name});
+			}),
+			button('Delete', () => confirm('Delete the position ' + p.name + '?') && preset({op: 'delete', id: p.id})));
+		return li;
+	}));
 }
 
 function showRecordings(state) {

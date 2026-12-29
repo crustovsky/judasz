@@ -32,6 +32,10 @@ func (f *fakePTZ) ptz(_ context.Context, op string) error {
 	return nil
 }
 
+func (f *fakePTZ) toPreset(ctx context.Context, id int) error {
+	return f.ptz(ctx, "ToPos")
+}
+
 func (f *fakePTZ) take() string {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -46,7 +50,7 @@ func moverTest(t *testing.T, fail map[string]int, fn func(ctx context.Context, m
 	synctest.Test(t, func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cam := &fakePTZ{fail: fail}
-		m := newMover(cam.ptz)
+		m := newMover(cam.ptz, cam.toPreset)
 		done := make(chan struct{})
 		go func() { m.run(ctx); close(done) }()
 		synctest.Wait()
@@ -137,6 +141,91 @@ func TestPTZStopsOnShutdown(t *testing.T) {
 		m.hold(ctx, "Left", "a")
 		cancel()
 		expect(t, cam, "Left Stop")
+	})
+}
+
+func TestPresetArrivesFromTheSavedSide(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		for approach, past := range map[string]string{"Left": "Right", "Right": "Left"} {
+			if err := m.goTo(ctx, 3, approach); err != nil {
+				t.Fatal(err)
+			}
+			expect(t, cam, "ToPos")
+			time.Sleep(presetTravel - time.Millisecond)
+			expect(t, cam, "") // the dead man's timer leaves a preset move alone
+			time.Sleep(time.Millisecond)
+			expect(t, cam, past)
+			time.Sleep(presetNudge)
+			expect(t, cam, "Stop ToPos")
+			if !m.settling() {
+				t.Fatal("not settling on the way back")
+			}
+			time.Sleep(presetReturn + settleTime - time.Millisecond)
+			if !m.settling() || m.panned() != approach {
+				t.Fatalf("settling %v, panned %s just before the end", m.settling(), m.panned())
+			}
+			time.Sleep(time.Millisecond)
+			if m.settling() {
+				t.Fatal("still settling")
+			}
+			expect(t, cam, "")
+		}
+	})
+}
+
+func TestPresetGivesWayToAButton(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, cancel func()) {
+		// At every stage of the move.
+		for _, after := range []time.Duration{time.Second, presetTravel + presetNudge/2, presetTravel + presetNudge + time.Second} {
+			m.goTo(ctx, 3, "Left")
+			time.Sleep(after)
+			cam.take()
+			m.hold(ctx, "Up", after.String())
+			expect(t, cam, "Stop Up")
+			time.Sleep(time.Minute)
+			expect(t, cam, "Stop") // the dead man's timer, and nothing more of the preset
+			if m.settling() {
+				t.Fatal("settling a minute later")
+			}
+		}
+		// A late release of an earlier press does not disturb the move.
+		m.goTo(ctx, 3, "Left")
+		m.release(ctx, time.Second.String())
+		expect(t, cam, "ToPos")
+		// Shutdown stops the camera.
+		cancel()
+		expect(t, cam, "Stop")
+	})
+}
+
+func TestPresetFailures(t *testing.T) {
+	moverTest(t, map[string]int{"ToPos": 3, "Right": 1}, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		if err := m.goTo(ctx, 3, "Left"); err == nil {
+			t.Fatal("no error")
+		}
+		expect(t, cam, "ToPos Stop ToPos Stop")
+		if err := m.goTo(ctx, 3, "Left"); err != nil {
+			t.Fatal(err) // the second attempt got through
+		}
+		time.Sleep(presetTravel)
+		expect(t, cam, "ToPos Stop ToPos Right Stop") // the step failed: stop, and leave it there
+		time.Sleep(time.Minute)
+		expect(t, cam, "")
+		if m.settling() {
+			t.Fatal("settling a minute later")
+		}
+	})
+}
+
+func TestPanDirectionIsRemembered(t *testing.T) {
+	moverTest(t, nil, func(ctx context.Context, m *mover, cam *fakePTZ, _ func()) {
+		for _, op := range []string{"Right", "Up", "ZoomInc", "Left", "Down"} {
+			m.hold(ctx, op, op)
+			m.release(ctx, op)
+		}
+		if m.panned() != "Left" {
+			t.Fatalf("panned %s", m.panned())
+		}
 	})
 }
 

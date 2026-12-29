@@ -4,6 +4,7 @@ import (
 	"context"
 	"embed"
 	"encoding/json"
+	"errors"
 	"io"
 	"io/fs"
 	"log"
@@ -18,7 +19,7 @@ var staticFiles embed.FS
 // newHandler builds the whole site. live serves /live/, the go2rtc proxy.
 // hasSub tells the page that a low bandwidth stream exists. rec is nil when
 // recording is off.
-func newHandler(m *mover, w *watcher, rec *recorder, live http.Handler, hasSub bool) http.Handler {
+func newHandler(m *mover, w *watcher, rec *recorder, presets *presetStore, live http.Handler, hasSub bool) http.Handler {
 	mux := http.NewServeMux()
 
 	static, _ := fs.Sub(staticFiles, "static")
@@ -60,13 +61,38 @@ func newHandler(m *mover, w *watcher, rec *recorder, live http.Handler, hasSub b
 		events, camErr := w.state()
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Header().Set("Cache-Control", "no-store")
-		state := map[string]any{"events": events, "cameraError": camErr, "sub": hasSub}
+		state := map[string]any{"events": events, "cameraError": camErr, "sub": hasSub, "presets": presets.all()}
 		if rec != nil {
 			name, manual := rec.active()
 			state["clips"] = rec.list()
 			state["recording"] = map[string]any{"name": name, "manual": manual}
 		}
 		json.NewEncoder(rw).Encode(state)
+	})
+
+	// Presets: op=save with a name, op=go, op=rename with a name, op=delete.
+	mux.HandleFunc("POST /api/preset", func(rw http.ResponseWriter, r *http.Request) {
+		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
+		defer cancel()
+		id, _ := strconv.Atoi(r.FormValue("id"))
+		var err error
+		switch r.FormValue("op") {
+		case "save":
+			err = presets.add(ctx, r.FormValue("name"))
+		case "go":
+			err = presets.goTo(ctx, id)
+		case "rename":
+			err = presets.rename(id, r.FormValue("name"))
+		case "delete":
+			err = presets.remove(ctx, id)
+		default:
+			err = errors.New("bad request")
+		}
+		if err != nil {
+			http.Error(rw, err.Error(), http.StatusBadGateway)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
 	})
 
 	// The page reports a failed stream here, with what its video element

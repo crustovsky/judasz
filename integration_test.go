@@ -43,6 +43,7 @@ type fakeCamera struct {
 	token   string // changed by a test to imitate a camera restart
 	logins  int
 	ops     []string
+	presets map[int]string // id -> name, as stored in the camera
 	motion  bool
 	badSnap bool
 	still   []byte
@@ -98,19 +99,51 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		var body []struct {
 			Cmd   string
 			Param struct {
-				Channel *int
-				Op      string
-				Speed   int
+				Channel   *int
+				Op        string
+				Speed     int
+				ID        int
+				PtzPreset *struct {
+					ID, Enable int
+					Name       string
+				}
 			}
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo") {
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo" && body[0].Cmd != "SetPtzPreset") {
 			io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
 			return
 		}
 		switch body[0].Cmd {
 		case "GetDevInfo":
 			io.WriteString(w, `[{"cmd":"GetDevInfo","code":0,"value":{"DevInfo":{"model":"E1 Zoom"}}}]`)
+		case "GetPtzPreset":
+			var list []string
+			for id := 1; id <= maxPresets; id++ {
+				name, on := f.presets[id]
+				list = append(list, fmt.Sprintf(`{"channel":0,"enable":%d,"id":%d,"name":%q}`, map[bool]int{true: 1}[on], id, name))
+			}
+			io.WriteString(w, `[{"cmd":"GetPtzPreset","code":0,"value":{"PtzPreset":[`+strings.Join(list, ",")+`]}}]`)
+		case "SetPtzPreset":
+			p := body[0].Param.PtzPreset
+			// Like the real camera: ASCII names only.
+			if p == nil || p.ID < 1 || p.ID > maxPresets || strings.ContainsFunc(p.Name, func(r rune) bool { return r > 126 }) {
+				io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
+				return
+			}
+			if p.Enable == 1 {
+				f.presets[p.ID] = p.Name
+			} else {
+				delete(f.presets, p.ID)
+			}
+			io.WriteString(w, `[{"cmd":"SetPtzPreset","code":0,"value":{"rspCode":200}}]`)
 		case "PtzCtrl":
+			if body[0].Param.Op == "ToPos" {
+				if _, ok := f.presets[body[0].Param.ID]; !ok {
+					io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
+					return
+				}
+				body[0].Param.Op += strconv.Itoa(body[0].Param.ID)
+			}
 			f.ops = append(f.ops, body[0].Param.Op)
 			io.WriteString(w, `[{"cmd":"PtzCtrl","code":0,"value":{"rspCode":200}}]`)
 		case "GetMdState":
@@ -257,7 +290,7 @@ func TestIntegration(t *testing.T) {
 
 	var still bytes.Buffer
 	jpeg.Encode(&still, image.NewGray(image.Rect(0, 0, 2560, 1920)), nil)
-	fake := &fakeCamera{token: "tok&1", still: still.Bytes()}
+	fake := &fakeCamera{token: "tok&1", presets: map[int]string{1: "from the app"}, still: still.Bytes()}
 	camSrv := httptest.NewServer(fake)
 	defer camSrv.Close()
 	tgFake := &fakeTelegram{}
@@ -291,12 +324,13 @@ func TestIntegration(t *testing.T) {
 	go rec.cleanup(ctx)
 	go tg.listen(ctx, rec.keep)
 
-	m := newMover(cam.ptz)
+	m := newMover(cam.ptz, cam.toPreset)
 	go m.run(ctx)
+	presets := &presetStore{path: filepath.Join(t.TempDir(), "presets.json"), cam: cam, m: m}
 	w := &watcher{motion: cam.motion, snap: cam.snap, tg: tg, rec: rec, pageURL: "https://judasz.example",
 		settling: func() bool { return false }} // the real rule is covered by the unit tests
 	go w.run(ctx)
-	site := httptest.NewServer(newHandler(m, w, rec, liveProxy(go2rtcAddr), true))
+	site := httptest.NewServer(newHandler(m, w, rec, presets, liveProxy(go2rtcAddr), true))
 	defer site.Close()
 	siteHost := strings.TrimPrefix(site.URL, "http://")
 
@@ -572,6 +606,71 @@ func TestIntegration(t *testing.T) {
 		return nil
 	}
 
+	t.Run("presets", func(t *testing.T) {
+		preset := func(form url.Values) int {
+			resp, err := http.PostForm(site.URL+"/api/preset", form)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+		saved := func() string {
+			_, body := get("/api/state")
+			var st struct{ Presets []savedPreset }
+			json.Unmarshal(body, &st)
+			return fmt.Sprint(st.Presets)
+		}
+		ptz("Right", "p")
+		ptz("Stop", "p")
+		// Id 1 belongs to someone else. The name stays here, the camera
+		// would refuse it.
+		if code := preset(url.Values{"op": {"save"}, "name": {" Stół "}}); code != 204 || saved() != "[{2 Stół Right}]" {
+			t.Fatalf("save = %d, presets %s", code, saved())
+		}
+		fake.set(func() {
+			if fake.presets[2] != "judasz" || fake.presets[1] != "from the app" {
+				t.Errorf("camera holds %v", fake.presets)
+			}
+		})
+		for _, bad := range []string{"", "  ", strings.Repeat("x", 41), "a\nb"} {
+			if code := preset(url.Values{"op": {"save"}, "name": {bad}}); code != 502 {
+				t.Errorf("save %q = %d, want 502", bad, code)
+			}
+		}
+		if code := preset(url.Values{"op": {"rename"}, "id": {"2"}, "name": {"Drzwi"}}); code != 204 || saved() != "[{2 Drzwi Right}]" {
+			t.Errorf("rename = %d, presets %s", code, saved())
+		}
+		before := ops()
+		if code := preset(url.Values{"op": {"go"}, "id": {"2"}}); code != 204 || ops() != before+" ToPos2" {
+			t.Errorf("go = %d, camera got %q", code, ops())
+		}
+		// A button takes over from the preset move.
+		ptz("Up", "q")
+		ptz("Stop", "q")
+		if ops() != before+" ToPos2 Stop Up Stop" {
+			t.Errorf("camera got %q", ops())
+		}
+		for _, form := range []url.Values{{"op": {"go"}, "id": {"1"}}, {"op": {"go"}}, {"op": {"delete"}, "id": {"9"}}, {"op": {"rename"}, "id": {"9"}, "name": {"x"}}, {"op": {"fly"}}} {
+			if code := preset(form); code != 502 {
+				t.Errorf("%v = %d, want 502", form, code)
+			}
+		}
+		// What is saved survives a restart.
+		again := &presetStore{path: presets.path}
+		if err := again.load(); err != nil || fmt.Sprint(again.all()) != "[{2 Drzwi Right}]" {
+			t.Errorf("reloaded %v, %v", again.all(), err)
+		}
+		if code := preset(url.Values{"op": {"delete"}, "id": {"2"}}); code != 204 || saved() != "[]" {
+			t.Errorf("delete = %d, presets %s", code, saved())
+		}
+		fake.set(func() {
+			if len(fake.presets) != 1 {
+				t.Errorf("camera still holds %v", fake.presets)
+			}
+		})
+	})
+
 	t.Run("motion alert and recording", func(t *testing.T) {
 		fake.set(func() { fake.motion = true })
 		defer fake.set(func() { fake.motion = false })
@@ -805,7 +904,7 @@ func TestDemo(t *testing.T) {
 	}
 	var still bytes.Buffer
 	jpeg.Encode(&still, image.NewGray(image.Rect(0, 0, 2560, 1920)), nil)
-	camSrv := httptest.NewServer(&fakeCamera{token: "tok&1", still: still.Bytes(), motion: true})
+	camSrv := httptest.NewServer(&fakeCamera{token: "tok&1", presets: map[int]string{1: "from the app"}, still: still.Bytes(), motion: true})
 	defer camSrv.Close()
 	env := map[string]string{
 		"LISTEN": addr, "STATE_DIRECTORY": t.TempDir(), "RECORD_DIR": t.TempDir(),
