@@ -196,8 +196,8 @@ Update this list as each one is confirmed:
 - [x] First `tsnet` login by link, HTTPS certificate, the page at `https://judasz.<tailnet>.ts.net`, in the container
 - [x] The camera's LAN is shared with the tailnet and reachable from the Docker host
 - [x] Finding the camera: a real Reolink answers a request without login as the search expects
-- [ ] HTTP-FLV stream plays in the browser, with sound (go2rtc reads it: H.264 2560x1920 and AAC)
-- [ ] PTZ and zoom commands, and that zoom speed 32 is usable when held
+- [ ] HTTP-FLV stream: plays in a desktop browser, picture after about 2 s. Sound not yet listened to
+- [ ] PTZ and zoom commands work from the page. Not yet judged: whether zoom speed 32 is usable when held
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
 - [ ] Telegram photo delivery, and the Keep button with the real Telegram
