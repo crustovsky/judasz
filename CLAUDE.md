@@ -181,6 +181,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - A strip of the last 20 motion snapshots, held in memory only. The strip loads small thumbnails, the full picture opens on tap.
 - A list of clips with Play, Keep and Delete, and a player.
 - Show clearly when the stream or a command has failed.
+- A device that falls more than 8 s behind the live picture cannot decode HD fast enough. The page switches it to SD and says so.
 
 ## Testing
 
@@ -197,7 +198,7 @@ Update this list as each one is confirmed:
 - [x] The camera's LAN is shared with the tailnet and reachable from the Docker host
 - [x] Finding the camera: a real Reolink answers a request without login as the search expects
 - [ ] HTTP-FLV stream: plays in a desktop browser, picture after about 2 s. Sound not yet listened to
-- [ ] PTZ and zoom commands work from the page. Not yet judged: whether zoom speed 32 is usable when held
+- [x] PTZ and zoom commands, from the page
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
 - [ ] Telegram photo delivery, and the Keep button with the real Telegram

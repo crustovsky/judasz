@@ -71,6 +71,17 @@ let lastTime = -1, frozenFor = 0;
 setInterval(() => {
 	const v = player.video;
 	if (document.hidden || !v || player.wsState !== WebSocket.OPEN) return frozenFor = 0;
+	// A device that decodes slower than the camera sends drifts ever further
+	// behind, until the player drops the part it is showing and freezes.
+	const b = v.buffered, live = b.length ? b.end(b.length - 1) : 0;
+	if (live - v.currentTime > 8) {
+		frozenFor = 0;
+		if (quality === 'cam' && !$('quality').hidden) {
+			$('quality').onclick();
+			flash('This device cannot keep up with HD. Switched to SD');
+		} else v.currentTime = live - 1;
+		return;
+	}
 	frozenFor = v.currentTime === lastTime ? frozenFor + 1 : 0;
 	lastTime = v.currentTime;
 	if (frozenFor >= 3) {
