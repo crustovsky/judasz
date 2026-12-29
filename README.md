@@ -65,6 +65,7 @@ All settings are in `.env`. See [.env.example](.env.example) for the full list w
 
 ## Good to know
 
+- `GET /api/health` answers 200 while the camera responds and 503 when it does not, for an uptime monitor on your tailnet.
 - Video is pulled from the camera only while someone is watching or a clip is being recorded, so a small router at the camera is not loaded around the clock.
 - Motion detection is the camera's own. Set its sensitivity in the camera's settings. Judasz starts an event when the camera reports motion on two checks in a row, two seconds apart, and ignores motion while the camera is being moved.
 - A clip starts a few seconds into the event. There is no pre-roll.

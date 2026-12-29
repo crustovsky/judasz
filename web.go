@@ -97,6 +97,17 @@ func newHandler(m *mover, zoom func(context.Context) (int, error), w *watcher, r
 		json.NewEncoder(rw).Encode(state)
 	})
 
+	// For a monitor: 200 while the camera answers, 503 with the reason when
+	// it does not.
+	mux.HandleFunc("GET /api/health", func(rw http.ResponseWriter, r *http.Request) {
+		rw.Header().Set("Cache-Control", "no-store")
+		if _, camErr := w.state(); camErr != "" {
+			http.Error(rw, "camera is not answering: "+camErr, http.StatusServiceUnavailable)
+			return
+		}
+		io.WriteString(rw, "ok\n")
+	})
+
 	// Presets: op=save with a name, op=go, op=rename with a name, op=delete.
 	mux.HandleFunc("POST /api/preset", func(rw http.ResponseWriter, r *http.Request) {
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)

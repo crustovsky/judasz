@@ -200,6 +200,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - A list of saved positions: tap to go, Rename, Delete, and Save this view.
 - A list of clips with Play, Keep and Delete, and a player.
 - Show clearly when the stream or a command has failed.
+- `GET /api/health` is for a monitor: 200 while the motion polling reaches the camera, 503 with the reason when it does not. While the camera is still being searched for, every path answers 503.
 - A device that falls more than 8 s behind the live picture cannot decode HD fast enough. The page switches it to SD and says so.
 
 ## Testing

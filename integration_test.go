@@ -498,6 +498,12 @@ func TestIntegration(t *testing.T) {
 		}
 	})
 
+	t.Run("health", func(t *testing.T) {
+		if code, body := get("/api/health"); code != 200 || string(body) != "ok\n" {
+			t.Errorf("health = %d %q", code, body)
+		}
+	})
+
 	t.Run("no framing, small bodies", func(t *testing.T) {
 		resp, err := http.Get(site.URL + "/")
 		if err != nil {
