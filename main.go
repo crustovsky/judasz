@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/signal"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -80,6 +81,7 @@ func run(env func(string) string) error {
 		// Where to look for the camera. Asked again on every search: a
 		// route may be approved while we wait.
 		networks = func() []netip.Prefix { return nil }
+		route    = func(addr string) string { return "local" }
 	)
 	pageURL := env("PAGE_URL")
 	if addr := env("LISTEN"); addr != "" {
@@ -110,6 +112,28 @@ func run(env func(string) string) error {
 			if plain, err := ts.Listen("tcp", ":80"); err == nil {
 				go http.Serve(plain, http.RedirectHandler("https://"+domains[0], http.StatusFound))
 			}
+		}
+		// How a viewer's device reaches this one. A relayed connection is
+		// slow, and the usual reason for video that will not start.
+		route = func(addr string) string {
+			ap, err := netip.ParseAddrPort(addr)
+			lc, err2 := ts.LocalClient()
+			if err != nil || err2 != nil {
+				return ""
+			}
+			st, err := lc.Status(ctx)
+			if err != nil {
+				return ""
+			}
+			for _, peer := range st.Peer {
+				if slices.Contains(peer.TailscaleIPs, ap.Addr()) {
+					if peer.CurAddr != "" {
+						return peer.HostName + ", direct"
+					}
+					return peer.HostName + ", relayed via " + peer.Relay
+				}
+			}
+			return ""
 		}
 		// The LANs that subnet routers share with the tailnet.
 		networks = func() (shared []netip.Prefix) {
@@ -254,7 +278,17 @@ func run(env func(string) string) error {
 		}
 	}()
 
-	ready := newHandler(m, w, rec, liveProxy(go2rtcAddr), len(streams) > 1)
+	site0 := newHandler(m, w, rec, liveProxy(go2rtcAddr), len(streams) > 1)
+	var ready http.Handler = http.HandlerFunc(func(rw http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/live/api/ws" {
+			site0.ServeHTTP(rw, r)
+			return
+		}
+		start, src := time.Now(), r.URL.Query().Get("src")
+		log.Printf("viewer on %s (%s)", src, route(r.RemoteAddr))
+		site0.ServeHTTP(rw, r)
+		log.Printf("viewer on %s left after %s (%s)", src, time.Since(start).Round(time.Second), route(r.RemoteAddr))
+	})
 	site.Store(&ready)
 
 	select {
