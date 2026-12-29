@@ -201,7 +201,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - The zoom slider stands upright next to the zoom buttons, zoomed in at the top. On a phone held sideways it lies under them.
 - A list of saved positions: tap to go, Rename, Delete, and Save this view.
 - A list of clips with Play, Keep and Delete, and a player.
-- Show clearly when the stream or a command has failed.
+- Show clearly when the stream or a command has failed. Errors are red. Plain messages, such as "Moving to ..." or a switch to SD, use the accent colour.
 - `GET /api/health` is for a monitor: 200 while the motion polling reaches the camera, 503 with the reason when it does not. While the camera is still being searched for, every path answers 503.
 - A device that falls more than 8 s behind the live picture cannot decode HD fast enough. The page switches it to SD and says so.
 - When the picture stops, the page connects again at once, without waiting for the old connection to close, which can take a minute when its data has stopped flowing. HD that stops twice in a row is more than the connection carries: the page goes on in SD and says so.

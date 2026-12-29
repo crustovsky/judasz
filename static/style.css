@@ -79,6 +79,7 @@ judasz-video video { max-height: max(30vh, calc(100dvh - 270px)); object-fit: co
 	border-radius: 12px;
 	color: var(--bad);
 }
+#notice.info { border-color: var(--accent); color: var(--accent); }
 
 #pad {
 	display: grid;
