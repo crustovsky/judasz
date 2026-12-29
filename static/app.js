@@ -53,8 +53,8 @@ class JudaszVideo extends VideoRTC {
 		return reconnecting;
 	}
 
-	// fail shows the problem and drops the connection. The base class then
-	// reconnects on its own schedule. The message stays until video plays.
+	// fail shows the problem and starts over. The message stays until video
+	// plays.
 	fail(text) {
 		this.failed = true;
 		const v = this.video, b = v.buffered, q = v.getVideoPlaybackQuality ? v.getVideoPlaybackQuality() : {};
@@ -66,7 +66,7 @@ class JudaszVideo extends VideoRTC {
 			sb: this.sourceBuffer && this.sourceBuffer.updating, pending: this.pending && this.pending.length,
 		})}).catch(() => {});
 		banner(text + '. Retrying', true);
-		if (this.ws) this.ws.close();
+		retry();
 	}
 }
 customElements.define('judasz-video', JudaszVideo);
@@ -74,13 +74,27 @@ customElements.define('judasz-video', JudaszVideo);
 const player = $('video');
 let quality = localStorage.getItem('quality') === 'cam_sub' ? 'cam_sub' : 'cam';
 
-function play() {
-	player.failed = false;
+// play connects, dropping any connection there is. Waiting for an old one to
+// close can take a minute when its data has stopped flowing.
+function play(failed = false) {
+	player.failed = failed;
 	player.ondisconnect();
 	player.src = new URL('live/api/ws?src=' + quality, location.href);
 	$('quality').textContent = quality === 'cam' ? 'HD' : 'SD';
 }
 play();
+
+// After a failure: connect again. HD that fails twice in a row is more than
+// the connection can carry, so go on in SD.
+let fails = 0, healthy = 0;
+function retry() {
+	healthy = 0;
+	if (++fails >= 2 && quality === 'cam' && !$('quality').hidden) {
+		fails = 0;
+		$('quality').onclick();
+		flash('HD keeps stopping, the connection may be too slow. Switched to SD');
+	} else play(true);
+}
 
 // The socket can stay open while the picture freezes. Notice that too.
 let lastTime = -1, frozenFor = 0;
@@ -99,6 +113,7 @@ setInterval(() => {
 		return;
 	}
 	frozenFor = v.currentTime === lastTime ? frozenFor + 1 : 0;
+	if (!frozenFor && lastTime >= 0 && ++healthy >= 5) fails = 0; // 20 s of moving picture
 	lastTime = v.currentTime;
 	if (frozenFor >= 3) {
 		frozenFor = 0;
