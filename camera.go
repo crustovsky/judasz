@@ -35,7 +35,10 @@ type camera struct {
 }
 
 func newCamera(host, user, pass string) *camera {
-	return &camera{host: host, user: user, pass: pass, hc: &http.Client{Timeout: 5 * time.Second, CheckRedirect: noRedirect}}
+	// Its own connections, so that they can be dropped when the camera
+	// starts answering nonsense on them.
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	return &camera{host: host, user: user, pass: pass, hc: &http.Client{Transport: tr, Timeout: 5 * time.Second, CheckRedirect: noRedirect}}
 }
 
 // noRedirect keeps a request, and the login in it, from being sent on to
@@ -94,14 +97,22 @@ func (c *camera) post(ctx context.Context, cmd, token string, param map[string]a
 			Detail  string `json:"detail"`
 		} `json:"error"`
 	}
-	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&reply); err != nil || len(reply) == 0 {
-		return nil, errors.New("camera: unreadable reply")
+	raw, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err := json.Unmarshal(raw, &reply); err != nil || len(reply) == 0 {
+		// What it sent instead helps to find out why. Not for a login,
+		// whose reply holds the token.
+		if cmd == "Login" {
+			return nil, fmt.Errorf("%w (%d bytes)", errUnreadable, len(raw))
+		}
+		return nil, fmt.Errorf("%w (%d bytes, %q)", errUnreadable, len(raw), raw[:min(len(raw), 80)])
 	}
 	if r := reply[0]; r.Code != 0 {
 		return nil, &camError{cmd, r.Error.Detail, r.Error.RspCode}
 	}
 	return reply[0].Value, nil
 }
+
+var errUnreadable = errors.New("camera: unreadable reply")
 
 // login returns a session token, a cached one while it lasts.
 //
@@ -120,6 +131,9 @@ func (c *camera) login(ctx context.Context) (string, error) {
 				_, err := c.newToken(ctx)
 				c.mu.Lock()
 				c.renewing = false
+				if err != nil {
+					c.renewAt = time.Now().Add(time.Minute) // not on every request
+				}
 				c.mu.Unlock()
 				if err != nil {
 					log.Printf("camera: renewing the login failed, will try again: %v", err)
@@ -165,6 +179,18 @@ func (c *camera) newToken(ctx context.Context) (string, error) {
 	return c.token, nil
 }
 
+// logout gives the session back. The camera holds about 30 at a time and
+// keeps each for an hour, so a series of restarts could use them up.
+func (c *camera) logout(ctx context.Context) {
+	c.mu.Lock()
+	token := c.token
+	c.token = ""
+	c.mu.Unlock()
+	if token != "" {
+		c.post(ctx, "Logout", token, map[string]any{})
+	}
+}
+
 // forget drops a token that the camera no longer accepts.
 func (c *camera) forget(token string) {
 	c.mu.Lock()
@@ -186,6 +212,14 @@ func (c *camera) call(ctx context.Context, cmd string, param map[string]any) (js
 		var ce *camError
 		if errors.As(err, &ce) && ce.code == errLogin && try == 0 {
 			c.forget(token)
+			continue
+		}
+		// Seen on the real camera: after a login renewal every reply was
+		// unreadable for half an hour, until the next renewal. So start
+		// over at once, with a new login on a new connection.
+		if errors.Is(err, errUnreadable) && try == 0 {
+			c.forget(token)
+			c.hc.CloseIdleConnections()
 			continue
 		}
 		return v, err
