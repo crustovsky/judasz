@@ -324,5 +324,8 @@ func run(env func(string) string) error {
 	cancel()
 	srv.Close()
 	<-moverDone // the camera has been told to stop
+	bye, done := context.WithTimeout(context.Background(), 2*time.Second)
+	defer done()
+	cam.logout(bye)
 	return err
 }

@@ -45,6 +45,8 @@ type fakeCamera struct {
 	ops     []string
 	presets map[int]string // id -> name, as stored in the camera
 	zoom    int
+	garbage int // this many API replies are not JSON
+	logouts int
 	motion  bool
 	badSnap bool
 	still   []byte
@@ -114,11 +116,20 @@ func (f *fakeCamera) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 		}
-		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo" && body[0].Cmd != "SetPtzPreset" && body[0].Cmd != "StartZoomFocus") {
+		if json.NewDecoder(r.Body).Decode(&body) != nil || len(body) != 1 || body[0].Cmd != q.Get("cmd") || (body[0].Param.Channel == nil && body[0].Cmd != "GetDevInfo" && body[0].Cmd != "SetPtzPreset" && body[0].Cmd != "StartZoomFocus" && body[0].Cmd != "Logout") {
 			io.WriteString(w, `[{"code":1,"error":{"detail":"param error","rspCode":-4}}]`)
 			return
 		}
+		if f.garbage > 0 && body[0].Cmd != "GetDevInfo" {
+			f.garbage--
+			io.WriteString(w, "<html>oops</html>")
+			return
+		}
 		switch body[0].Cmd {
+		case "Logout":
+			f.logouts++
+			f.token += "x" // the old one is no good any more
+			io.WriteString(w, `[{"cmd":"Logout","code":0,"value":{"rspCode":200}}]`)
 		case "GetDevInfo":
 			io.WriteString(w, `[{"cmd":"GetDevInfo","code":0,"value":{"DevInfo":{"model":"E1 Zoom"}}}]`)
 		case "GetPtzPreset":
@@ -548,6 +559,32 @@ func TestIntegration(t *testing.T) {
 		fake.set(func() {
 			if fake.logins != 2 {
 				t.Errorf("%d logins, want 2: the token must be reused", fake.logins)
+			}
+		})
+
+		// A reply that is not JSON: start over with a new login, unnoticed.
+		fake.set(func() { fake.garbage = 1 })
+		if _, err := cam.motion(ctx); err != nil {
+			t.Errorf("after one unreadable reply: %v", err)
+		}
+		fake.set(func() {
+			if fake.logins != 3 {
+				t.Errorf("%d logins, want 3: an unreadable reply calls for a new login", fake.logins)
+			}
+		})
+		// Twice in a row it is an error, which says what came instead.
+		fake.set(func() { fake.garbage = 2 })
+		if _, err := cam.motion(ctx); err == nil || !strings.Contains(err.Error(), "oops") {
+			t.Errorf("after two unreadable replies: %v", err)
+		}
+		// Logging out gives the session back; the next call logs in again.
+		cam.logout(ctx)
+		if _, err := cam.motion(ctx); err != nil {
+			t.Errorf("after logout: %v", err)
+		}
+		fake.set(func() {
+			if fake.logouts != 1 || fake.logins != 5 {
+				t.Errorf("%d logouts, %d logins, want 1 and 5", fake.logouts, fake.logins)
 			}
 		})
 
