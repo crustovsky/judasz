@@ -886,7 +886,7 @@ func TestIntegration(t *testing.T) {
 			t.Fatalf("recording = %+v", readState().Recording)
 		}
 		if !tgFake.called("sendPhoto chat=42 text=Motion at ", "\nhttps://judasz.example markup=", "jpeg=true",
-			`{"text":"Live","url":"https://judasz.example"}`, `{"text":"Clip","url":"https://judasz.example/api/rec/`+name+`"}`,
+			`{"text":"Live","url":"https://judasz.example"}`, `{"text":"Clip","url":"https://judasz.example/?clip=`+name+`"}`,
 			`{"text":"Keep recording","callback_data":"keep:`+name+`"}`) {
 			t.Errorf("telegram got %q", tgFake.calls)
 		}
@@ -908,6 +908,18 @@ func TestIntegration(t *testing.T) {
 		// The event ends ten seconds after the motion does, and so does the clip.
 		fake.set(func() { fake.motion = false })
 		eventually(t, "end of the clip", func() bool { return readState().Recording.Name == "" })
+		// The finished clip is rewritten as an ordinary MP4, where it is: kept.
+		kept := filepath.Join(clipDir, "keep", name)
+		eventually(t, "rewrite of the clip", func() bool {
+			b, _ := os.ReadFile(kept)
+			return len(b) > 0 && !bytes.Contains(b, []byte("moof")) && bytes.Contains(b, []byte("stsz"))
+		})
+		if out, err := exec.Command("ffmpeg", "-v", "error", "-i", kept, "-f", "null", "-").CombinedOutput(); err != nil || len(out) > 0 {
+			t.Errorf("ffmpeg on the rewritten clip: %v, %s", err, out)
+		}
+		if parts, _ := filepath.Glob(filepath.Join(clipDir, "*.part")); len(parts) > 0 {
+			t.Errorf("left behind: %v", parts)
+		}
 		c := findClip(name)
 		if age := time.Since(time.Unix(c.Time, 0)); c.Active || c.Size < 10000 || age < 0 || age > time.Minute {
 			t.Fatalf("clip = %+v, started %v ago", c, age)

@@ -9,6 +9,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"reflect"
 	"slices"
 	"strconv"
@@ -537,7 +539,7 @@ func TestEventRecordsUntilMotionEnds(t *testing.T) {
 			t.Fatalf("clips %v, want %v", f.clips, want)
 		}
 		want := [][]button{
-			{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/api/rec/clip1.mp4"}},
+			{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/?clip=clip1.mp4"}},
 			{{Text: "Keep recording", Data: "keep:clip1.mp4"}},
 		}
 		if !reflect.DeepEqual(f.buttons[0], want) {
@@ -568,7 +570,7 @@ func TestAlertDuringManualRecording(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.manualClip = true, "manual.mp4" }, func(f *fakeAlerts, w *watcher) {
 		time.Sleep(3 * time.Second)
 		f.expectSent(t, "photo@2s")
-		want := [][]button{{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/api/rec/manual.mp4"}}}
+		want := [][]button{{{Text: "Live", URL: "https://judasz.example"}, {Text: "Clip", URL: "https://judasz.example/?clip=manual.mp4"}}}
 		if !reflect.DeepEqual(f.buttons[0], want) || len(f.clips) != 0 {
 			t.Fatalf("buttons %v, clips %v", f.buttons[0], f.clips)
 		}
@@ -738,4 +740,160 @@ func TestPause(t *testing.T) {
 			t.Fatalf("sent %v after resume", f.sent)
 		}
 	})
+}
+
+// A fragmented MP4 made by hand, the way go2rtc writes one and a few ways it
+// does not, becomes an ordinary one with every sample in the index and in
+// place.
+func TestDefragment(t *testing.T) {
+	u32 := func(v ...uint32) (b []byte) {
+		for _, x := range v {
+			b = be.AppendUint32(b, x)
+		}
+		return b
+	}
+	trak := func(id, timescale uint32) []byte {
+		return box("trak",
+			box("tkhd", u32(3, 0, 0, id, 0, 0), make([]byte, 60)),
+			box("mdia",
+				box("mdhd", u32(0, 0, 0, timescale, 0, 0)),
+				box("minf", box("stbl", box("stsd", u32(0, 0)), box("stts", u32(0, 0))))))
+	}
+	file := slices.Concat(
+		box("ftyp", []byte("isom")),
+		box("moov",
+			box("mvhd", u32(0, 0, 0, 1000, 0), make([]byte, 80)),
+			trak(1, 90000), trak(2, 16000),
+			box("mvex", box("trex", u32(0, 1, 1, 0, 0, 0)), box("trex", u32(0, 2, 1, 1024, 0, 0x02000000)))),
+	)
+	// piece adds a moof with one track's run, and its samples.
+	piece := func(trafs []byte, samples string) {
+		file = slices.Concat(file, box("moof", box("mfhd", u32(0, 1)), trafs), box("mdat", []byte(samples)))
+	}
+	// The place of the samples, counted from the moof: its size and the
+	// header of the data box.
+	at := func(traf int) uint32 { return uint32(8 + 16 + traf + 8) }
+	// Track 1 as go2rtc does it: one sample, everything in the tfhd.
+	piece(box("traf",
+		box("tfhd", u32(0x020038, 1, 3000, 3, 0x02000000)), box("tfdt", u32(0, 0)),
+		box("trun", u32(1, 1, at(8+28+16+20)))), "KEY")
+	// Track 2: defaults from the header, two samples in a run.
+	piece(box("traf",
+		box("tfhd", u32(0x020000, 2)), box("tfdt", u32(0, 0)),
+		box("trun", u32(0x201, 2, at(8+16+16+28), 2, 4))), "aabbbb")
+	// Track 1 again, after a gap of 6000, with all the fields a run can have:
+	// first sample's flags aside, then duration, size, flags and shift each.
+	piece(box("traf",
+		box("tfhd", u32(0x020000, 1)), box("tfdt", u32(1<<24, 0, 9000)),
+		box("trun", u32(0xf01, 2, at(8+16+20+52), 3000, 2, 0x01010000, 0, 1500, 4, 0x01010000, 100))), "p1p2p2")
+	// The recording stopped in the middle of this one.
+	piece(box("traf",
+		box("tfhd", u32(0x020038, 1, 3000, 400, 0x01010000)), box("tfdt", u32(0, 13500)),
+		box("trun", u32(1, 1, at(8+28+16+20)))), "cut off")
+
+	dir := t.TempDir()
+	src, dst := filepath.Join(dir, "src.mp4"), filepath.Join(dir, "dst.mp4")
+	os.WriteFile(src, file, 0o644)
+	if changed, err := defragment(src, dst); !changed || err != nil {
+		t.Fatalf("defragment = %v, %v", changed, err)
+	}
+	out, _ := os.ReadFile(dst)
+
+	// Read it back: the tables of each track, and the samples they point to.
+	type track struct {
+		tables  map[string][]uint32
+		chunks  []uint64
+		samples []string
+	}
+	var (
+		tracks []*track
+		top    []string
+		walk   func(b []byte) error
+	)
+	walk = func(b []byte) error {
+		return boxes(b, func(typ string, b []byte) error {
+			switch typ {
+			case "moov", "mdia", "minf", "stbl":
+				return walk(b)
+			case "trak":
+				tracks = append(tracks, &track{tables: map[string][]uint32{}})
+				return walk(b)
+			case "mvex":
+				t.Error("the new file still says that pieces follow")
+			case "mvhd", "tkhd", "mdhd", "stts", "ctts", "stss", "stsc", "stsz":
+				var row []uint32
+				for ; len(b) >= 4; b = b[4:] {
+					row = append(row, be.Uint32(b))
+				}
+				if len(tracks) == 0 {
+					tracks = append(tracks, &track{tables: map[string][]uint32{}}) // the movie's own
+				}
+				tracks[len(tracks)-1].tables[typ] = row
+			case "co64":
+				for b = b[8:]; len(b) >= 8; b = b[8:] {
+					tracks[len(tracks)-1].chunks = append(tracks[len(tracks)-1].chunks, be.Uint64(b))
+				}
+			}
+			return nil
+		})
+	}
+	if err := boxes(out[:bytes.Index(out, []byte("mdat"))-4], func(typ string, b []byte) error {
+		top = append(top, typ)
+		if typ == "moov" {
+			return walk(b)
+		}
+		return nil
+	}); err != nil || !slices.Equal(top, []string{"ftyp", "moov"}) || len(tracks) != 3 {
+		t.Fatalf("boxes %v, %d tracks, %v", top, len(tracks)-1, err)
+	}
+	for _, tr := range tracks[1:] {
+		// stsc rows: first chunk, samples in each, description.
+		sizes, rows, chunk := tr.tables["stsz"][3:], tr.tables["stsc"][2:], 0
+		for len(sizes) > 0 {
+			for len(rows) > 3 && int(rows[3]) == chunk+1 {
+				rows = rows[3:]
+			}
+			pos := tr.chunks[chunk]
+			for range rows[1] {
+				tr.samples = append(tr.samples, string(out[pos:pos+uint64(sizes[0])]))
+				pos, sizes = pos+uint64(sizes[0]), sizes[1:]
+			}
+			chunk++
+		}
+	}
+	movie, video, audio := tracks[0], tracks[1], tracks[2]
+	for _, c := range []struct {
+		what      string
+		got, want any
+	}{
+		{"video samples", video.samples, []string{"KEY", "p1", "p2p2"}},
+		{"audio samples", audio.samples, []string{"aa", "bbbb"}},
+		// Count, then (samples, duration): the gap makes the first one longer.
+		{"video stts", video.tables["stts"][1:], []uint32{3, 1, 9000, 1, 3000, 1, 1500}},
+		{"audio stts", audio.tables["stts"][1:], []uint32{1, 2, 1024}},
+		{"video ctts", video.tables["ctts"][1:], []uint32{2, 2, 0, 1, 100}},
+		{"video stss", video.tables["stss"][1:], []uint32{1, 1}},
+		{"audio stss", audio.tables["stss"], []uint32(nil)},
+		{"video stsc", video.tables["stsc"][1:], []uint32{2, 1, 1, 1, 2, 2, 1}},
+		{"audio stsc", audio.tables["stsc"][1:], []uint32{1, 1, 2, 1}},
+		// 13500 of 90000 and 2048 of 16000, and the longer in thousandths.
+		{"video length", video.tables["mdhd"][4], uint32(13500)},
+		{"audio length", audio.tables["mdhd"][4], uint32(2048)},
+		{"video length in the movie", video.tables["tkhd"][5], uint32(150)},
+		{"movie length", movie.tables["mvhd"][4], uint32(150)},
+	} {
+		if !reflect.DeepEqual(c.got, c.want) {
+			t.Errorf("%s = %v, want %v", c.what, c.got, c.want)
+		}
+	}
+
+	// An ordinary file is left alone, and so is one that is no MP4.
+	if changed, err := defragment(dst, src+".2"); changed || err != nil {
+		t.Errorf("defragment of an ordinary MP4 = %v, %v", changed, err)
+	}
+	os.WriteFile(src, []byte("not a video at all"), 0o644)
+	changed, err := defragment(src, src+".2")
+	if _, statErr := os.Stat(src + ".2"); changed || statErr == nil {
+		t.Errorf("defragment of text = %v, %v, file written: %v", changed, err, statErr == nil)
+	}
 }

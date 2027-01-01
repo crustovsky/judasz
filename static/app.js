@@ -418,6 +418,14 @@ function showRecordings(state) {
 	}));
 }
 
+// The Clip button of an alert opens the page with ?clip=NAME: play it, with
+// Keep and Delete for it in the list below.
+const linked = new URLSearchParams(location.search).get('clip');
+if (linked) {
+	history.replaceState(null, '', location.pathname);
+	if (/^[\d_-]+\.mp4$/.test(linked)) view('video', 'api/rec/' + linked);
+}
+
 refresh();
 setInterval(refresh, 5000);
 document.addEventListener('visibilitychange', refresh);
