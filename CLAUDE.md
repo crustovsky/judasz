@@ -48,6 +48,7 @@ Changes reach `main` only through a pull request whose `test` run has passed; di
 | `presets.go` | saved positions and their names |
 | `motion.go` | polling, motion events, alerts, snapshots |
 | `record.go` | clips: recording, keeping, cleanup |
+| `defrag.go` | rewrites a finished clip as an ordinary MP4 |
 | `telegram.go` | sending alerts, receiving button presses |
 | `judge.go` | the AI check: asks Claude whether a snapshot is worth an alert |
 | `go2rtc.go` | the go2rtc child and the `/live/` proxy |
@@ -188,7 +189,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - Motion while the camera is being moved, and for 10 s afterwards, does not start an event.
 - Every event is recorded. An alert is sent for it unless one went out in the last 120 s.
 - The alert is a photo with the time and `PAGE_URL` as text, so it is a link. If the snapshot or photo fails, send text only.
-- Buttons under the alert: Live (the page), Clip (the recording), Keep recording.
+- Buttons under the alert: Live (the page), Clip (the page with that clip in its player, `?clip=NAME`), Keep recording.
 
 **Pausing**
 - For working in front of the camera: motion detection can be paused for an hour or until resumed. While paused there are no events, clips or alerts; a running event ends. Manual recording and the motion polling, which is also the health check, go on.
@@ -206,6 +207,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 
 **Recording**
 - One clip per event, copied from go2rtc's `stream.mp4` into a file: main stream, H.264 with AAC, no transcoding. Named by its start time, `2006-01-02_15-04-05.mp4`. The name is the clip's identity everywhere.
+- go2rtc's stream is a fragmented MP4: one piece per frame, no index, no length in the header. Chrome plays that as it arrives, but an iPhone reads through the whole file first, which took ages for a 50 MB clip. So when a clip ends it is rewritten as an ordinary MP4 with the index in front (`defrag.go`, standard library only, no ffmpeg in the image): the same samples, not re-encoded, 0.13 s for 50 MB. Checked with ffmpeg on a real clip: identical packets and timing. The rewrite goes to `NAME.part` and replaces the clip by a rename, also when the clip was kept meanwhile. At start, leftovers of a stopped program and older clips are rewritten too. A clip still being recorded, or whose rewrite failed, plays as before.
 - If the clip ends before the event does, as when the stream drops, the rest of the event is recorded as another clip. Retried at most every 10 s.
 - The clip starts a few seconds into the event, after the motion is noticed and the stream connects. There is no pre-roll, because that needs video around the clock.
 - Clips in `RECORD_DIR` are deleted after `RECORD_DAYS`. Kept clips are moved to `RECORD_DIR/keep` and stay until deleted by hand or from the page. The files are the whole state.
@@ -248,6 +250,7 @@ Update this list as each one is confirmed:
 - [x] Telegram photo delivery and the Live, Clip and Keep buttons with the real Telegram
 - [ ] The AI check against the real API: the request is accepted and a torch through the door gap was dismissed. A real person alerting, and the cost per day, not yet confirmed
 - [ ] Pausing from the real Telegram: commands, the menu and the buttons
+- [ ] Rewritten clips start at once on the iPhone, in Telegram's browser and in Safari
 - [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop (a clip is written and ffprobe reads it)
 - [ ] How much load a recording puts on the router at the camera. Clips are about 0.5 MB per second
 - [ ] Playback on the phone. iPhones need iOS 17.1 or later for MSE

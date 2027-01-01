@@ -78,11 +78,9 @@ func (r *recorder) start(ctx context.Context, manual bool) string {
 	}
 
 	go func() {
-		defer close(done)
 		n, err := r.copyStream(ctx, file)
 		file.Close()
 		r.mu.Lock()
-		defer r.mu.Unlock()
 		r.name, r.stopIt = "", nil
 		if n == 0 {
 			// Nothing came from the camera. The clip may have been moved to
@@ -90,6 +88,11 @@ func (r *recorder) start(ctx context.Context, manual bool) string {
 			os.Remove(filepath.Join(r.dir, name))
 			os.Remove(filepath.Join(r.dir, "keep", name))
 			log.Printf("record: no video for %s: %v", name, err)
+		}
+		r.mu.Unlock()
+		close(done)
+		if n > 0 {
+			r.finish(name)
 		}
 	}()
 	return name
@@ -111,9 +114,35 @@ func (r *recorder) copyStream(ctx context.Context, file *os.File) (int64, error)
 	return io.Copy(file, resp.Body) // ends when ctx is cancelled
 }
 
+// finish rewrites a clip that has ended as an ordinary MP4, which starts
+// playing at once and can be seeked everywhere: see defragment. Until it is
+// done, and if it fails, the clip stays as it was recorded, which plays too.
+func (r *recorder) finish(name string) (changed bool) {
+	src := r.path(name)
+	if src == "" {
+		return false
+	}
+	part := filepath.Join(r.dir, name+".part")
+	changed, err := defragment(src, part)
+	if err != nil {
+		log.Printf("record: %s stays as recorded: %v", name, err)
+	}
+	if !changed {
+		return false
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	// Meanwhile it may have been kept, which moves it, or deleted.
+	if dst := r.path(name); dst == "" || name == r.name || os.Rename(part, dst) != nil {
+		os.Remove(part)
+		return false
+	}
+	return true
+}
+
 // stop ends the clip in progress, if it was started the same way: a motion
 // event ending does not cut a manual recording short. It returns once the
-// file is complete.
+// recording has ended; the rewrite by finish follows.
 func (r *recorder) stop(manual bool) {
 	r.mu.Lock()
 	if r.name == "" || r.manual != manual {
@@ -203,7 +232,22 @@ func (r *recorder) list() []clip {
 }
 
 // cleanup deletes clips older than maxAge, except kept ones, once an hour.
+// At the start it finishes what a stop of the program left behind, and clips
+// from before finish existed.
 func (r *recorder) cleanup(ctx context.Context) {
+	parts, _ := filepath.Glob(filepath.Join(r.dir, "*.part"))
+	for _, p := range parts {
+		os.Remove(p)
+	}
+	n := 0
+	for _, c := range r.list() {
+		if !c.Active && ctx.Err() == nil && r.finish(c.Name) {
+			n++
+		}
+	}
+	if n > 0 {
+		log.Printf("record: rewrote %d clips as ordinary MP4 files", n)
+	}
 	for {
 		for _, c := range r.list() {
 			if !c.Kept && !c.Active && time.Since(time.Unix(c.Time, 0)) > r.maxAge {

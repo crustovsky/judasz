@@ -276,7 +276,7 @@ func (w *watcher) alert(ctx context.Context, now time.Time, clip string, kept, a
 		text += "\n" + w.pageURL
 		buttons = [][]button{{{Text: "Live", URL: w.pageURL}}}
 		if clip != "" {
-			buttons[0] = append(buttons[0], button{Text: "Clip", URL: w.pageURL + "/api/rec/" + clip})
+			buttons[0] = append(buttons[0], button{Text: "Clip", URL: w.pageURL + "/?clip=" + clip})
 		}
 	}
 	if clip != "" && !kept {
