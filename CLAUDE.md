@@ -193,7 +193,8 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 **Pausing**
 - For working in front of the camera: motion detection can be paused for an hour or until resumed. While paused there are no events, clips or alerts; a running event ends. Manual recording and the motion polling, which is also the health check, go on.
 - From the page (the Motion section) and from Telegram: `/pause1h`, `/pause`, `/resume`, `/status`, and the buttons under the bot's answer. Commands and presses count only from `TG_CHAT`.
-- A timed pause ends by itself with a silent message. The pause is held in memory only, so a restart ends it: a forgotten pause must not outlive an update.
+- Every pause and resume puts one silent line with the pause buttons into the chat, wherever it came from: the page, a command or a button. The chat then shows what happened and when. A press of a button sends a new line, it does not rewrite the old one.
+- A timed pause ends by itself, also with a silent line. The pause is held in memory only, so a restart ends it: a forgotten pause must not outlive an update.
 
 **AI check**
 - The camera's motion detection fires on sunlight through a gap, shadows and the like. With an API key, the alert's snapshot, shrunk to about 1280 wide, goes to Claude with a fixed question: is this worth an alert (a person, an animal, fire, damage, anything out of place), and why in one sentence.

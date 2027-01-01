@@ -266,17 +266,18 @@ func (f *fakeTelegram) say(chat int, text string) {
 }
 
 // called reports whether a recorded call contains all the given parts.
-func (f *fakeTelegram) called(parts ...string) bool {
+func (f *fakeTelegram) called(parts ...string) bool { return f.count(parts...) > 0 }
+
+// count is the number of calls that contain all the parts.
+func (f *fakeTelegram) count(parts ...string) (n int) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return slices.ContainsFunc(f.calls, func(call string) bool {
-		for _, p := range parts {
-			if !strings.Contains(call, p) {
-				return false
-			}
+	for _, call := range f.calls {
+		if !slices.ContainsFunc(parts, func(p string) bool { return !strings.Contains(call, p) }) {
+			n++
 		}
-		return true
-	})
+	}
+	return n
 }
 
 type syncBuffer struct {
@@ -828,6 +829,16 @@ func TestIntegration(t *testing.T) {
 		if code := detect(url.Values{"op": {"pause"}, "minutes": {"60"}}); code != 204 || paused() != "paused for 1h0m0s" {
 			t.Fatalf("pause for an hour = %d, %s", code, paused())
 		}
+		// The chat is told, with the buttons.
+		// Messages about a timed pause: "until 15:04", not "until you resume it".
+		timed := func() int {
+			all := []string{"sendMessage chat=42 text=Motion detection is paused until ", `"callback_data":"resume"`}
+			return tgFake.count(all...) - tgFake.count(append(all, "until you resume it")...)
+		}
+		isOn := []string{"sendMessage chat=42 text=Motion detection is on", `"callback_data":"pause:60"`}
+		if timed() != 1 {
+			t.Fatalf("pause from the page, not said in the chat: %q", tgFake.calls)
+		}
 		// Motion while paused: no event, no clip, no alert.
 		fake.set(func() { fake.motion = true })
 		time.Sleep(7 * time.Second)
@@ -835,11 +846,12 @@ func TestIntegration(t *testing.T) {
 		if tgFake.called("sendPhoto") || readState().Recording.Name != "" {
 			t.Fatalf("alert or clip while paused: %q", tgFake.calls)
 		}
-		if code := detect(url.Values{"op": {"resume"}}); code != 204 || paused() != "on" {
-			t.Fatalf("resume = %d, %s", code, paused())
+		if code := detect(url.Values{"op": {"resume"}}); code != 204 || paused() != "on" || tgFake.count(isOn...) != 1 {
+			t.Fatalf("resume = %d, %s, %q", code, paused(), tgFake.calls)
 		}
 
 		// The same from Telegram: commands, then the buttons under the answer.
+		// Each says it once, in a new message.
 		tgFake.say(666, "/pause")
 		tgFake.say(42, "/pause")
 		eventually(t, "answer to /pause", func() bool {
@@ -850,12 +862,14 @@ func TestIntegration(t *testing.T) {
 		}
 		tgFake.say(42, "/pause1h@judasz_bot")
 		eventually(t, "answer to /pause1h", func() bool {
-			return tgFake.called("sendMessage chat=42 text=Motion detection is paused until ", ":") && paused() == "paused for 1h0m0s"
+			return timed() == 2 && paused() == "paused for 1h0m0s"
 		})
+		tgFake.say(42, "/status")
+		eventually(t, "answer to /status", func() bool { return timed() == 3 })
 		tgFake.press(666, "resume")
 		tgFake.press(42, "resume")
-		eventually(t, "resume button", func() bool { return tgFake.called("editMessageText chat=42 text=Motion detection is on") })
-		if paused() != "on" || !tgFake.called("answerCallbackQuery", "Not allowedpress") {
+		eventually(t, "resume button", func() bool { return tgFake.count(isOn...) == 2 })
+		if tgFake.called("editMessageText") || paused() != "on" || !tgFake.called("answerCallbackQuery", "Not allowedpress") {
 			t.Fatalf("after Resume: %s, %q", paused(), tgFake.calls)
 		}
 		tgFake.say(42, "hello")

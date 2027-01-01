@@ -708,13 +708,14 @@ func TestJudge(t *testing.T) {
 	}
 }
 
-// While paused, motion starts nothing. A timed pause ends by itself and says
-// so; motion that is still there then starts an event.
+// While paused, motion starts nothing. Every pause and resume is said in the
+// chat, silently. A timed pause ends by itself; motion that is still there
+// then starts an event.
 func TestPause(t *testing.T) {
 	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
 		time.Sleep(10 * time.Second)
 		f.expectSent(t, "photo@2s")
-		w.pause(time.Hour)
+		w.pause(t.Context(), time.Hour)
 		time.Sleep(3 * time.Second)
 		if want := []string{"start@2s", "stop@12s"}; !slices.Equal(f.clips, want) {
 			t.Fatalf("clips %v, want %v: the pause ends the event", f.clips, want)
@@ -723,17 +724,17 @@ func TestPause(t *testing.T) {
 			t.Fatal(got)
 		}
 		time.Sleep(time.Hour)
-		f.expectSent(t, "photo@2s", "silent text@1h0m10s", "photo@1h0m12s")
+		f.expectSent(t, "photo@2s", "silent text@10s", "silent text@1h0m10s", "photo@1h0m12s")
 
-		w.pause(0)
+		w.pause(t.Context(), 0)
 		time.Sleep(24 * time.Hour)
-		f.expectSent(t, "photo@2s", "silent text@1h0m10s", "photo@1h0m12s")
+		f.expectSent(t, "photo@2s", "silent text@10s", "silent text@1h0m10s", "photo@1h0m12s", "silent text@1h0m13s")
 		if got := w.pauseText(); got != "Motion detection is paused until you resume it" {
 			t.Fatal(got)
 		}
-		w.resume()
+		w.resume(t.Context())
 		time.Sleep(5 * time.Second)
-		if n := len(f.sent); n != 4 || w.pauseText() != "Motion detection is on" {
+		if n := len(f.sent); n != 7 || f.sent[5] != "silent text@25h0m13s" || w.pauseText() != "Motion detection is on" {
 			t.Fatalf("sent %v after resume", f.sent)
 		}
 	})
