@@ -79,6 +79,7 @@ Docker host -> container (this app) -> tailnet -> phone, desktop
 - `tsnet` is only how browsers reach the page. It needs no ports, TUN device or privileges.
 - Nothing may depend on where the host is or on its LAN IP.
 - The router at the camera must advertise the camera's LAN, and the route must be approved in the Tailscale admin console. A router that is merely on the tailnet shares nothing. The LAN's range must differ from the Docker host's own LAN, or the route hijacks the host's local traffic.
+- The same goes for any other subnet router on the tailnet: if one advertises the Docker host's own LAN and the host accepts routes, traffic from the container to devices on that LAN goes into the host's tunnel instead of onto the LAN. Seen: a clip reached a phone on the same WiFi at 27 kB/s, every packet split in two (the tunnel's MTU is 1280), against 18 MB/s once fixed. It looked like a slow player. The fix is on the host, a rule that sends its own LAN to the main routing table before Tailscale's: `ip rule add to <LAN range> priority 2500 lookup main`, made permanent in the host's network configuration. Then restart the container, which keeps the old connection state otherwise. To check: `ip route get <a LAN device>` on the host must name the LAN interface, not `tailscale0`.
 - The router at the camera has a weak CPU. Pull video only while someone is watching or a clip is being recorded. Never around the clock.
 
 ## Hard rules
@@ -250,7 +251,7 @@ Update this list as each one is confirmed:
 - [x] Telegram photo delivery and the Live, Clip and Keep buttons with the real Telegram
 - [ ] The AI check against the real API: the request is accepted and a torch through the door gap was dismissed. A real person alerting, and the cost per day, not yet confirmed
 - [ ] Pausing from the real Telegram: commands, the menu and the buttons
-- [ ] Rewritten clips start at once on the iPhone, in Telegram's browser and in Safari
+- [x] Rewritten clips play on the iPhone in Telegram's browser. Safari itself not tried
 - [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop (a clip is written and ffprobe reads it)
 - [ ] How much load a recording puts on the router at the camera. Clips are about 0.5 MB per second
 - [ ] Playback on the phone. iPhones need iOS 17.1 or later for MSE
