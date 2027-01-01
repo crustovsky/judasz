@@ -265,9 +265,11 @@ func run(env func(string) string) error {
 	if env("TG_TOKEN") != "" && env("TG_CHAT") != "" {
 		tg := newTelegram(env("TG_TOKEN"), env("TG_CHAT"))
 		w.tg = tg
+		var keep func(string) error
 		if rec != nil {
-			go tg.listen(ctx, rec.keep)
+			keep = rec.keep
 		}
+		go tg.listen(ctx, keep, w)
 	} else {
 		log.Print("TG_TOKEN or TG_CHAT not set: no Telegram alerts")
 	}

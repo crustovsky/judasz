@@ -707,3 +707,34 @@ func TestJudge(t *testing.T) {
 		t.Errorf("err = %v", err)
 	}
 }
+
+// While paused, motion starts nothing. A timed pause ends by itself and says
+// so; motion that is still there then starts an event.
+func TestPause(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn = true }, func(f *fakeAlerts, w *watcher) {
+		time.Sleep(10 * time.Second)
+		f.expectSent(t, "photo@2s")
+		w.pause(time.Hour)
+		time.Sleep(3 * time.Second)
+		if want := []string{"start@2s", "stop@12s"}; !slices.Equal(f.clips, want) {
+			t.Fatalf("clips %v, want %v: the pause ends the event", f.clips, want)
+		}
+		if got := w.pauseText(); !strings.HasPrefix(got, "Motion detection is paused until ") {
+			t.Fatal(got)
+		}
+		time.Sleep(time.Hour)
+		f.expectSent(t, "photo@2s", "silent text@1h0m10s", "photo@1h0m12s")
+
+		w.pause(0)
+		time.Sleep(24 * time.Hour)
+		f.expectSent(t, "photo@2s", "silent text@1h0m10s", "photo@1h0m12s")
+		if got := w.pauseText(); got != "Motion detection is paused until you resume it" {
+			t.Fatal(got)
+		}
+		w.resume()
+		time.Sleep(5 * time.Second)
+		if n := len(f.sent); n != 4 || w.pauseText() != "Motion detection is on" {
+			t.Fatalf("sent %v after resume", f.sent)
+		}
+	})
+}

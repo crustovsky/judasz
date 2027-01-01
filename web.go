@@ -89,6 +89,9 @@ func newHandler(m *mover, zoom func(context.Context) (int, error), w *watcher, r
 		rw.Header().Set("Content-Type", "application/json")
 		rw.Header().Set("Cache-Control", "no-store")
 		state := map[string]any{"events": events, "cameraError": camErr, "sub": hasSub, "presets": presets.all()}
+		if paused, until, _ := w.pauseState(); paused {
+			state["paused"] = map[string]any{"until": max(0, until.Unix())} // 0: until resumed
+		}
 		if rec != nil {
 			name, manual := rec.active()
 			state["clips"] = rec.list()
@@ -106,6 +109,24 @@ func newHandler(m *mover, zoom func(context.Context) (int, error), w *watcher, r
 			return
 		}
 		io.WriteString(rw, "ok\n")
+	})
+
+	// Motion detection: op=pause, with minutes or without for "until
+	// resumed", and op=resume.
+	mux.HandleFunc("POST /api/detect", func(rw http.ResponseWriter, r *http.Request) {
+		minutes, err := strconv.Atoi(r.FormValue("minutes"))
+		switch op := r.FormValue("op"); {
+		case op == "resume":
+			w.resume()
+		case op == "pause" && r.FormValue("minutes") == "":
+			w.pause(0)
+		case op == "pause" && err == nil && minutes > 0 && minutes <= 24*60:
+			w.pause(time.Duration(minutes) * time.Minute)
+		default:
+			http.Error(rw, "bad request", http.StatusBadRequest)
+			return
+		}
+		rw.WriteHeader(http.StatusNoContent)
 	})
 
 	// Presets: op=save with a name, op=go, op=rename with a name, op=delete.

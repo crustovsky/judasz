@@ -118,6 +118,11 @@ button.held { background: var(--accent); border-color: var(--accent); color: #14
 #positions, #motion, #recordings { padding: 0 16px 24px; }
 #positions h2, #motion h2, #recordings h2 { margin: 8px 0; font-size: 14px; font-weight: 600; color: var(--dim); text-transform: uppercase; letter-spacing: .06em; }
 #empty, #noclips { margin: 0; color: var(--dim); }
+#detect { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 0 0 12px; }
+#detect.paused { color: var(--accent); }
+#detect button { padding: 10px 14px; }
+#detectstate:empty { display: none; }
+#detectstate { flex-basis: 100%; }
 
 #strip { display: flex; gap: 8px; margin: 0; padding: 0 0 8px; list-style: none; overflow-x: auto; }
 #strip button { display: block; padding: 0; overflow: hidden; background: #000; }

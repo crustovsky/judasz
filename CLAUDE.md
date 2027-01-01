@@ -190,6 +190,11 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - The alert is a photo with the time and `PAGE_URL` as text, so it is a link. If the snapshot or photo fails, send text only.
 - Buttons under the alert: Live (the page), Clip (the recording), Keep recording.
 
+**Pausing**
+- For working in front of the camera: motion detection can be paused for an hour or until resumed. While paused there are no events, clips or alerts; a running event ends. Manual recording and the motion polling, which is also the health check, go on.
+- From the page (the Motion section) and from Telegram: `/pause1h`, `/pause`, `/resume`, `/status`, and the buttons under the bot's answer. Commands and presses count only from `TG_CHAT`.
+- A timed pause ends by itself with a silent message. The pause is held in memory only, so a restart ends it: a forgotten pause must not outlive an update.
+
 **AI check**
 - The camera's motion detection fires on sunlight through a gap, shadows and the like. With an API key, the alert's snapshot, shrunk to about 1280 wide, goes to Claude with a fixed question: is this worth an alert (a person, an animal, fire, damage, anything out of place), and why in one sentence.
 - Worth it: the usual alert, with the reason in the text. Not worth it: the same message with "Probably nothing" and the reason, sent silently (`disable_notification`), so nothing is lost and a wrong call can be seen afterwards. The clip is recorded either way.
@@ -205,7 +210,7 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - Clips in `RECORD_DIR` are deleted after `RECORD_DAYS`. Kept clips are moved to `RECORD_DIR/keep` and stay until deleted by hand or from the page. The files are the whole state.
 - Keep works from the alert's button and from the page, also while the clip is still being recorded.
 - The Record button on the page makes a manual clip. It is kept from the start and ends on Stop or after 30 minutes. One clip at a time: motion during a manual clip sends an alert that links to it.
-- Telegram presses are accepted only from `TG_CHAT`. The bot must not be shared with another program that reads its updates.
+- Telegram presses and commands are accepted only from `TG_CHAT`. The bot must not be shared with another program that reads its updates.
 - Clip names from requests are checked against the name pattern before touching the disk.
 
 **UI**
@@ -240,7 +245,8 @@ Update this list as each one is confirmed:
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
 - [x] Telegram photo delivery and the Live, Clip and Keep buttons with the real Telegram
-- [ ] The AI check against the real API: request accepted, verdicts sensible on real snapshots, cost per day
+- [ ] The AI check against the real API: the request is accepted and a torch through the door gap was dismissed. A real person alerting, and the cost per day, not yet confirmed
+- [ ] Pausing from the real Telegram: commands, the menu and the buttons
 - [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop (a clip is written and ffprobe reads it)
 - [ ] How much load a recording puts on the router at the camera. Clips are about 0.5 MB per second
 - [ ] Playback on the phone. iPhones need iOS 17.1 or later for MSE

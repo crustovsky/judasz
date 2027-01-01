@@ -94,13 +94,50 @@ func (t *telegram) post(ctx context.Context, method, contentType string, body io
 	return nil
 }
 
-// listen waits for presses of the "Keep recording" button and calls keep with
-// the clip's name. It asks Telegram by long polling, an outgoing request, so
-// nothing has to be reachable from the internet. Presses from any chat but
-// ours are refused.
-func (t *telegram) listen(ctx context.Context, keep func(clip string) error) {
+// pauser is the motion detection, as the bot's commands see it.
+type pauser interface {
+	pause(time.Duration)
+	resume()
+	pauseText() string
+}
+
+// pauseButtons go under the answer to a command.
+var pauseButtons = [][]button{{
+	{Text: "Pause 1 h", Data: "pause:60"}, {Text: "Pause", Data: "pause:0"}, {Text: "Resume", Data: "resume"},
+}}
+
+// control carries out a command or a press of a pause button. ok is false
+// when it is neither.
+func control(p pauser, cmd string) (ok bool) {
+	switch cmd {
+	case "/pause", "pause:0":
+		p.pause(0)
+	case "/pause1h", "pause:60":
+		p.pause(time.Hour)
+	case "/resume", "resume":
+		p.resume()
+	case "/status", "/start":
+	default:
+		return false
+	}
+	return true
+}
+
+// listen waits for presses of buttons and for commands. "Keep recording"
+// calls keep with the clip's name, which is nil without recording. /pause,
+// /pause1h, /resume and /status, and the buttons under their answer, turn the
+// motion detection off and on. It asks Telegram by long polling, an outgoing
+// request, so nothing has to be reachable from the internet. Anything from a
+// chat but ours is refused.
+func (t *telegram) listen(ctx context.Context, keep func(clip string) error, det pauser) {
 	type update struct {
-		ID    int64 `json:"update_id"`
+		ID      int64 `json:"update_id"`
+		Message *struct {
+			Text string `json:"text"`
+			Chat struct {
+				ID int64 `json:"id"`
+			} `json:"chat"`
+		} `json:"message"`
 		Press *struct {
 			ID      string `json:"id"`
 			Data    string `json:"data"`
@@ -113,11 +150,22 @@ func (t *telegram) listen(ctx context.Context, keep func(clip string) error) {
 			} `json:"message"`
 		} `json:"callback_query"`
 	}
+	// The commands show up in the chat's menu.
+	type command struct {
+		Command     string `json:"command"`
+		Description string `json:"description"`
+	}
+	t.call(ctx, "setMyCommands", map[string]any{"commands": []command{
+		{"pause1h", "Pause motion detection for an hour"},
+		{"pause", "Pause motion detection until resumed"},
+		{"resume", "Turn motion detection on again"},
+		{"status", "Is motion detection on?"},
+	}}, nil)
 	offset, failing := int64(0), false
 	for ctx.Err() == nil {
 		var updates []update
 		err := t.call(ctx, "getUpdates", map[string]any{
-			"offset": offset, "timeout": 25, "allowed_updates": []string{"callback_query"},
+			"offset": offset, "timeout": 25, "allowed_updates": []string{"callback_query", "message"},
 		}, &updates)
 		if err != nil {
 			if !failing && ctx.Err() == nil {
@@ -133,6 +181,13 @@ func (t *telegram) listen(ctx context.Context, keep func(clip string) error) {
 		failing = false
 		for _, u := range updates {
 			offset = u.ID + 1
+			if m := u.Message; m != nil && strconv.FormatInt(m.Chat.ID, 10) == t.chat {
+				// "/pause@name_of_the_bot" in a group.
+				cmd, _, _ := strings.Cut(strings.TrimSpace(m.Text), "@")
+				if control(det, cmd) {
+					t.sendText(ctx, det.pauseText(), pauseButtons, false)
+				}
+			}
 			p := u.Press
 			if p == nil {
 				continue
@@ -141,8 +196,16 @@ func (t *telegram) listen(ctx context.Context, keep func(clip string) error) {
 			name, isKeep := strings.CutPrefix(p.Data, "keep:")
 			switch {
 			case strconv.FormatInt(p.Message.Chat.ID, 10) != t.chat:
+			case control(det, p.Data):
+				answer = det.pauseText()
+				// Say it in the message the buttons are under.
+				t.call(ctx, "editMessageText", map[string]any{
+					"chat_id": t.chat, "message_id": p.Message.ID, "text": answer, "reply_markup": keyboard{pauseButtons},
+				}, nil)
 			case !isKeep:
 				answer = "Already kept"
+			case keep == nil:
+				answer = "Recording is off"
 			default:
 				if err := keep(name); err != nil {
 					answer = "Not kept: " + err.Error()

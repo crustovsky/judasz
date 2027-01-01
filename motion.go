@@ -55,9 +55,63 @@ type watcher struct {
 	rec     clips   // nil: no recording
 	pageURL string
 
-	mu     sync.Mutex
-	events []event // oldest first
-	camErr string  // last polling error, "" when the camera answers
+	mu       sync.Mutex
+	events   []event // oldest first
+	camErr   string  // last polling error, "" when the camera answers
+	paused   bool
+	pauseEnd time.Time // zero: until resumed by hand
+}
+
+// pause turns motion detection off: no events, clips or alerts. For d, or
+// with d zero until resume. It is not kept across a restart, so a forgotten
+// pause ends with the next update at the latest.
+func (w *watcher) pause(d time.Duration) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	w.paused, w.pauseEnd = true, time.Time{}
+	if d > 0 {
+		w.pauseEnd = time.Now().Add(d)
+	}
+	log.Printf("motion: detection paused, %s", w.pauseTextLocked())
+}
+
+func (w *watcher) resume() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.paused {
+		log.Print("motion: detection resumed")
+	}
+	w.paused = false
+}
+
+// pauseState reports a pause and when it ends, zero for never. A pause whose
+// time is up ends here; ended says so, once.
+func (w *watcher) pauseState() (paused bool, until time.Time, ended bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.paused && !w.pauseEnd.IsZero() && !time.Now().Before(w.pauseEnd) {
+		w.paused, ended = false, true
+		log.Print("motion: the pause is over, detection resumed")
+	}
+	return w.paused, w.pauseEnd, ended
+}
+
+// pauseText says it in words, for Telegram.
+func (w *watcher) pauseText() string {
+	w.pauseState()
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.pauseTextLocked()
+}
+
+func (w *watcher) pauseTextLocked() string {
+	switch {
+	case !w.paused:
+		return "Motion detection is on"
+	case w.pauseEnd.IsZero():
+		return "Motion detection is paused until you resume it"
+	}
+	return "Motion detection is paused until " + w.pauseEnd.Format("15:04")
 }
 
 // run polls for motion. Motion starts an event: one clip, and an alert unless
@@ -86,6 +140,18 @@ func (w *watcher) run(ctx context.Context) {
 		on, err := w.motion(ctx)
 		w.setCamErr(err)
 		now := time.Now()
+		paused, _, ended := w.pauseState()
+		if ended && w.tg != nil {
+			if err := w.tg.sendText(ctx, "Motion detection is on again", nil, true); err != nil {
+				log.Printf("motion: telegram message failed: %v", err)
+			}
+		}
+		if paused {
+			on = false
+			if inEvent {
+				end()
+			}
+		}
 		// One poll with motion is often a flicker: a light, the infrared
 		// switching, a reflection.
 		if err == nil && on && !w.settling() {

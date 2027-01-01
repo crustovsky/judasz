@@ -6,6 +6,7 @@ Judasz is Polish for a door peephole. It is a small web app for one Reolink pan/
 - pan, tilt and zoom with press-and-hold buttons, plus a zoom slider
 - saved camera positions with names
 - motion alerts on Telegram with a snapshot and buttons: Live, Clip, Keep recording
+- a pause for when you work in view of the camera: an hour or until resumed, from the page or with `/pause1h`, `/pause` and `/resume` in the bot's chat
 - optionally, Claude looks at the snapshot first, and an alert for sunlight or a shadow arrives without a sound
 - one video clip per motion event, as plain MP4 files in a folder, deleted after a few days unless kept
 - manual recording, a list of clips and a player
