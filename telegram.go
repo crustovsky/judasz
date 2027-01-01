@@ -38,19 +38,20 @@ func newTelegram(token, chat string) *telegram {
 	return &telegram{"https://api.telegram.org/bot" + token, chat, &http.Client{Timeout: 40 * time.Second}}
 }
 
-func (t *telegram) sendText(ctx context.Context, text string, buttons [][]button) error {
-	msg := map[string]any{"chat_id": t.chat, "text": text}
+func (t *telegram) sendText(ctx context.Context, text string, buttons [][]button, silent bool) error {
+	msg := map[string]any{"chat_id": t.chat, "text": text, "disable_notification": silent}
 	if buttons != nil {
 		msg["reply_markup"] = keyboard{buttons}
 	}
 	return t.call(ctx, "sendMessage", msg, nil)
 }
 
-func (t *telegram) sendPhoto(ctx context.Context, caption string, img []byte, buttons [][]button) error {
+func (t *telegram) sendPhoto(ctx context.Context, caption string, img []byte, buttons [][]button, silent bool) error {
 	var body bytes.Buffer
 	mw := multipart.NewWriter(&body)
 	mw.WriteField("chat_id", t.chat)
 	mw.WriteField("caption", caption)
+	mw.WriteField("disable_notification", strconv.FormatBool(silent))
 	if buttons != nil {
 		markup, _ := json.Marshal(keyboard{buttons})
 		mw.WriteField("reply_markup", string(markup))

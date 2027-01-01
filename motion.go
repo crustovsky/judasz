@@ -18,6 +18,7 @@ const (
 	eventQuiet    = 10 * time.Second // an event ends after this long without motion
 	eventMaxLen   = 5 * time.Minute  // or here; lasting motion starts a new event
 	clipRetry     = 10 * time.Second // a clip that ended early is started again this often
+	relook        = 20 * time.Second // a dismissed event is shown to the judge again this often
 	keepEvents    = 20
 )
 
@@ -30,8 +31,9 @@ type event struct {
 }
 
 type alerter interface {
-	sendPhoto(ctx context.Context, caption string, img []byte, buttons [][]button) error
-	sendText(ctx context.Context, text string, buttons [][]button) error
+	// silent: delivered without sound or vibration
+	sendPhoto(ctx context.Context, caption string, img []byte, buttons [][]button, silent bool) error
+	sendText(ctx context.Context, text string, buttons [][]button, silent bool) error
 }
 
 // clips is the recorder, as the watcher sees it.
@@ -46,9 +48,12 @@ type watcher struct {
 	motion   func(context.Context) (bool, error)
 	snap     func(context.Context) ([]byte, error)
 	settling func() bool
-	tg       alerter // nil: no Telegram
-	rec      clips   // nil: no recording
-	pageURL  string
+	// look judges a snapshot: is it worth an alert, and why. nil: every
+	// event is.
+	look    func(context.Context, []byte) (bool, string, error)
+	tg      alerter // nil: no Telegram
+	rec     clips   // nil: no recording
+	pageURL string
 
 	mu     sync.Mutex
 	events []event // oldest first
@@ -64,6 +69,10 @@ func (w *watcher) run(ctx context.Context) {
 		streak                       int // polls in a row with motion that counts
 		started, lastSeen, lastAlert time.Time
 		lastClip                     time.Time // when recording was last started
+		dismissed                    bool      // the judge saw nothing in this event so far
+		lastLook                     time.Time
+		clip                         string
+		manual                       bool
 	)
 	end := func() {
 		inEvent = false
@@ -94,7 +103,17 @@ func (w *watcher) run(ctx context.Context) {
 			}
 			if now.Sub(lastSeen) >= eventQuiet || now.Sub(started) >= eventMaxLen {
 				end()
-			} else if w.rec != nil && now.Sub(lastClip) >= clipRetry {
+				break
+			}
+			// Sunlight may have started the event and a person may walk in
+			// later: keep looking while the motion lasts.
+			if dismissed && on && now.Sub(lastLook) >= relook {
+				lastLook = now
+				if dismissed = w.alert(ctx, now, clip, manual, true); !dismissed {
+					lastAlert = now
+				}
+			}
+			if w.rec != nil && now.Sub(lastClip) >= clipRetry {
 				// The stream may have dropped. Record the rest of the event
 				// as another clip.
 				if name, _ := w.rec.active(); name == "" {
@@ -104,16 +123,19 @@ func (w *watcher) run(ctx context.Context) {
 			}
 		case streak >= motionPolls:
 			inEvent, started, lastSeen, lastClip = true, now, now, now
-			var clip string
-			manual := false
+			clip, manual, dismissed = "", false, false
 			if w.rec != nil {
 				if clip = w.rec.start(ctx, false); clip == "" {
 					clip, manual = w.rec.active() // a manual recording covers this event
 				}
 			}
 			if now.Sub(lastAlert) >= alertCooldown {
-				lastAlert = now
-				w.alert(ctx, now, clip, manual)
+				lastLook = now
+				// A dismissed event does not count as an alert: the next
+				// event is judged on its own.
+				if dismissed = w.alert(ctx, now, clip, manual, false); !dismissed {
+					lastAlert = now
+				}
 			}
 		}
 		select {
@@ -141,8 +163,34 @@ func (w *watcher) setCamErr(err error) {
 
 // alert sends the snapshot with the page's address, which Telegram turns into
 // a link, and buttons: open the live page, open the clip, keep the clip.
-func (w *watcher) alert(ctx context.Context, now time.Time, clip string, kept bool) {
+//
+// With a judge, the snapshot is shown to it first. What it dismisses is still
+// sent, but silently and with its reason, and alert returns true. again marks
+// a later look at an event that was dismissed: it sends nothing unless the
+// judge now sees something.
+func (w *watcher) alert(ctx context.Context, now time.Time, clip string, kept, again bool) (dismissed bool) {
+	img, err := w.snap(ctx)
+	if err != nil {
+		img = nil
+		log.Printf("motion: snapshot failed: %v", err)
+	}
 	text := "Motion at " + now.Format("15:04:05")
+	if img != nil && w.look != nil {
+		notify, reason, err := w.look(ctx, img)
+		switch {
+		case err != nil:
+			log.Printf("motion: the AI check failed, alerting anyway: %v", err)
+		case !notify:
+			dismissed = true
+			log.Printf("motion: dismissed by the AI check: %q", reason)
+			text = "Probably nothing at " + now.Format("15:04:05") + "\n" + reason
+		default:
+			text += "\n" + reason
+		}
+	}
+	if dismissed && again {
+		return true
+	}
 	var buttons [][]button
 	if w.pageURL != "" {
 		text += "\n" + w.pageURL
@@ -154,30 +202,27 @@ func (w *watcher) alert(ctx context.Context, now time.Time, clip string, kept bo
 	if clip != "" && !kept {
 		buttons = append(buttons, []button{{Text: "Keep recording", Data: "keep:" + clip}})
 	}
-	img, err := w.snap(ctx)
-	if err != nil {
-		img = nil
-		log.Printf("motion: snapshot failed: %v", err)
-	} else {
+	if img != nil {
 		w.mu.Lock()
-		w.events = append(w.events, event{now.UnixMilli(), now.Unix(), img, thumbnail(img)})
+		w.events = append(w.events, event{now.UnixMilli(), now.Unix(), img, shrink(img, 320)})
 		if len(w.events) > keepEvents {
 			w.events = w.events[1:]
 		}
 		w.mu.Unlock()
 	}
 	if w.tg == nil {
-		return
+		return dismissed
 	}
 	if img != nil {
-		if err = w.tg.sendPhoto(ctx, text, img, buttons); err == nil {
-			return
+		if err = w.tg.sendPhoto(ctx, text, img, buttons, dismissed); err == nil {
+			return dismissed
 		}
 		log.Printf("motion: telegram photo failed, sending text: %v", err)
 	}
-	if err := w.tg.sendText(ctx, text, buttons); err != nil {
+	if err := w.tg.sendText(ctx, text, buttons, dismissed); err != nil {
 		log.Printf("motion: telegram message failed: %v", err)
 	}
+	return dismissed
 }
 
 // state returns the events, newest first, and the camera error if any.
@@ -191,15 +236,15 @@ func (w *watcher) state() ([]event, string) {
 	return out, w.camErr
 }
 
-// thumbnail shrinks a JPEG to about 320 pixels wide by keeping every nth
-// pixel. Crude, but the camera's stills are megabytes and the page shows 20.
-func thumbnail(src []byte) []byte {
+// shrink makes a JPEG about width pixels wide by keeping every nth pixel.
+// Crude, but the camera's stills are megabytes and the page shows 20.
+func shrink(src []byte, width int) []byte {
 	img, err := jpeg.Decode(bytes.NewReader(src))
 	if err != nil {
 		return src
 	}
 	b := img.Bounds()
-	n := max(1, b.Dx()/320)
+	n := max(1, b.Dx()/width)
 	small := image.NewRGBA(image.Rect(0, 0, b.Dx()/n, b.Dy()/n))
 	for y := range small.Rect.Dy() {
 		for x := range small.Rect.Dx() {

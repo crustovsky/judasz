@@ -3,8 +3,12 @@ package main
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"reflect"
 	"slices"
 	"strconv"
@@ -302,11 +306,32 @@ type fakeAlerts struct {
 	motionOn, settling        bool
 	motionErr, snapErr, tgErr error
 	polls                     []time.Duration // since start
-	sent                      []string        // "photo@120s" or "text@120s"
+	sent                      []string        // "photo@120s" or "text@120s", "silent photo@2s"
+	captions                  []string        // of the photos
 	buttons                   [][][]button    // of each message sent
 	clips                     []string        // "start@0s", "stop@30s"
 	manualClip                string          // a manual recording in progress
 	begin                     time.Time
+	nothing                   bool  // what the judge says
+	lookErr                   error // or that it fails
+	looks                     int
+}
+
+func (f *fakeAlerts) look(context.Context, []byte) (bool, string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.looks++
+	if f.nothing {
+		return false, "Empty room", f.lookErr
+	}
+	return true, "A person", f.lookErr
+}
+
+func quiet(silent bool) string {
+	if silent {
+		return "silent "
+	}
+	return ""
 }
 
 func (f *fakeAlerts) start(_ context.Context, manual bool) string {
@@ -351,22 +376,23 @@ func (f *fakeAlerts) snap(context.Context) ([]byte, error) {
 	return []byte{0xFF, 0xD8, 1}, f.snapErr
 }
 
-func (f *fakeAlerts) sendPhoto(_ context.Context, caption string, _ []byte, buttons [][]button) error {
+func (f *fakeAlerts) sendPhoto(_ context.Context, caption string, _ []byte, buttons [][]button, silent bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	if f.tgErr != nil {
 		return f.tgErr
 	}
 	f.buttons = append(f.buttons, buttons)
-	f.sent = append(f.sent, "photo@"+f.since().String())
+	f.sent = append(f.sent, quiet(silent)+"photo@"+f.since().String())
+	f.captions = append(f.captions, caption)
 	return nil
 }
 
-func (f *fakeAlerts) sendText(_ context.Context, text string, buttons [][]button) error {
+func (f *fakeAlerts) sendText(_ context.Context, text string, buttons [][]button, silent bool) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.buttons = append(f.buttons, buttons)
-	f.sent = append(f.sent, "text@"+f.since().String())
+	f.sent = append(f.sent, quiet(silent)+"text@"+f.since().String())
 	return nil
 }
 
@@ -565,5 +591,119 @@ func TestRedactor(t *testing.T) {
 	got := out.String()
 	if strings.Count(got, "[redacted]") != 5 || strings.Contains(got, "s$") || strings.Contains(got, "s%24") || strings.Contains(got, "AAtoken") {
 		t.Fatalf("not redacted:\n%s", got)
+	}
+}
+
+// What the judge dismisses is sent silently, once. While the motion lasts it
+// looks again, and alerts aloud when it sees something.
+func TestDismissedEventIsSilent(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.nothing = true, true }, func(f *fakeAlerts, w *watcher) {
+		w.look = f.look
+		time.Sleep(time.Minute)
+		f.expectSent(t, "silent photo@2s")
+		if f.looks != 3 || !strings.HasPrefix(f.captions[0], "Probably nothing at ") || !strings.Contains(f.captions[0], "\nEmpty room\n") {
+			t.Fatalf("%d looks, caption %q", f.looks, f.captions[0])
+		}
+		f.set(func() { f.nothing = false })
+		time.Sleep(20 * time.Second)
+		f.expectSent(t, "silent photo@2s", "photo@1m2s")
+		if !strings.Contains(f.captions[1], "\nA person\n") {
+			t.Fatalf("caption %q", f.captions[1])
+		}
+		// Alerted: no more looks in this event.
+		time.Sleep(time.Minute)
+		if f.looks != 4 {
+			t.Fatalf("%d looks, want 4", f.looks)
+		}
+		f.expectSent(t, "silent photo@2s", "photo@1m2s")
+	})
+}
+
+// A dismissed event does not use up the two minutes between alerts.
+func TestDismissedEventDoesNotDelayTheNext(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.nothing = true, true }, func(f *fakeAlerts, w *watcher) {
+		w.look = f.look
+		time.Sleep(5 * time.Second)
+		f.set(func() { f.motionOn = false })
+		time.Sleep(20 * time.Second)
+		f.set(func() { f.motionOn, f.nothing = true, false })
+		time.Sleep(10 * time.Second)
+		f.expectSent(t, "silent photo@2s", "photo@28s")
+	})
+}
+
+// A judge that fails must not cost an alert.
+func TestFailedAICheckAlerts(t *testing.T) {
+	watcherTest(t, func(f *fakeAlerts) { f.motionOn, f.nothing, f.lookErr = true, true, errors.New("HTTP 529") }, func(f *fakeAlerts, w *watcher) {
+		w.look = f.look
+		time.Sleep(time.Minute)
+		f.expectSent(t, "photo@2s")
+		if f.looks != 1 {
+			t.Fatalf("%d looks, want 1", f.looks)
+		}
+	})
+}
+
+func TestJudge(t *testing.T) {
+	reply, status := "", 200
+	var got struct {
+		Model    string
+		Messages []struct {
+			Content []struct {
+				Type   string
+				Source struct {
+					Type, Data string
+					MediaType  string `json:"media_type"`
+				}
+			}
+		}
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("X-Api-Key") != "sk-test" || r.Header.Get("Anthropic-Version") == "" {
+			t.Errorf("headers %v", r.Header)
+		}
+		json.NewDecoder(r.Body).Decode(&got)
+		w.WriteHeader(status)
+		io.WriteString(w, reply)
+	}))
+	defer srv.Close()
+	j := newJudge("sk-test", "")
+	j.url = srv.URL
+
+	answer := func(stop, text string) string {
+		b, _ := json.Marshal(map[string]any{"stop_reason": stop, "content": []map[string]string{
+			{"type": "thinking", "thinking": ""}, {"type": "text", "text": text}}})
+		return string(b)
+	}
+	reply = answer("end_turn", `{"reason":"Empty room","notify":false}`)
+	notify, reason, err := j.look(t.Context(), []byte{0xFF, 0xD8, 1})
+	if err != nil || notify || reason != "Empty room" {
+		t.Fatalf("look = %v, %q, %v", notify, reason, err)
+	}
+	img := got.Messages[0].Content[0]
+	if got.Model != judgeModel || img.Type != "image" || img.Source.MediaType != "image/jpeg" || img.Source.Data != "/9gB" {
+		t.Fatalf("request = %+v", got)
+	}
+	reply = answer("end_turn", `{"reason":"A cat","notify":true}`)
+	if notify, _, err := j.look(t.Context(), nil); err != nil || !notify {
+		t.Fatalf("look = %v, %v", notify, err)
+	}
+	for name, bad := range map[string]string{
+		"refusal":  answer("refusal", ""),
+		"not json": answer("end_turn", "I see nothing"),
+		"no field": answer("end_turn", `{"reason":"x"}`),
+	} {
+		reply = bad
+		if _, _, err := j.look(t.Context(), nil); err == nil {
+			t.Errorf("%s: no error", name)
+		}
+	}
+	reply, status = `{"type":"error","error":{"type":"authentication_error","message":"invalid x-api-key"}}`, 401
+	if _, _, err := j.look(t.Context(), nil); err == nil || !strings.Contains(err.Error(), "401 authentication_error") {
+		t.Errorf("err = %v", err)
+	}
+	j.url = "http://127.0.0.1:1/v1/messages?key=sk-test"
+	if _, _, err := j.look(t.Context(), nil); err == nil || strings.Contains(err.Error(), "sk-test") {
+		t.Errorf("err = %v", err)
 	}
 }
