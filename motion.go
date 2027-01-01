@@ -65,23 +65,39 @@ type watcher struct {
 // pause turns motion detection off: no events, clips or alerts. For d, or
 // with d zero until resume. It is not kept across a restart, so a forgotten
 // pause ends with the next update at the latest.
-func (w *watcher) pause(d time.Duration) {
+func (w *watcher) pause(ctx context.Context, d time.Duration) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
 	w.paused, w.pauseEnd = true, time.Time{}
 	if d > 0 {
 		w.pauseEnd = time.Now().Add(d)
 	}
-	log.Printf("motion: detection paused, %s", w.pauseTextLocked())
+	text := w.pauseTextLocked()
+	w.mu.Unlock()
+	log.Printf("motion: detection paused, %s", text)
+	w.say(ctx, text)
 }
 
-func (w *watcher) resume() {
+func (w *watcher) resume(ctx context.Context) {
 	w.mu.Lock()
-	defer w.mu.Unlock()
-	if w.paused {
+	was := w.paused
+	w.paused = false
+	w.mu.Unlock()
+	if was {
 		log.Print("motion: detection resumed")
 	}
-	w.paused = false
+	w.say(ctx, "Motion detection is on")
+}
+
+// say puts a pause or a resume into the chat, without a sound, wherever it
+// came from: the page, a command or a button. The chat then shows what
+// happened and when.
+func (w *watcher) say(ctx context.Context, text string) {
+	if w.tg == nil {
+		return
+	}
+	if err := w.tg.sendText(ctx, text, pauseButtons, true); err != nil {
+		log.Printf("motion: telegram message failed: %v", err)
+	}
 }
 
 // pauseState reports a pause and when it ends, zero for never. A pause whose
@@ -141,10 +157,8 @@ func (w *watcher) run(ctx context.Context) {
 		w.setCamErr(err)
 		now := time.Now()
 		paused, _, ended := w.pauseState()
-		if ended && w.tg != nil {
-			if err := w.tg.sendText(ctx, "Motion detection is on again", nil, true); err != nil {
-				log.Printf("motion: telegram message failed: %v", err)
-			}
+		if ended {
+			w.say(ctx, "Motion detection is on again")
 		}
 		if paused {
 			on = false

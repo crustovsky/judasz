@@ -117,11 +117,11 @@ func newHandler(m *mover, zoom func(context.Context) (int, error), w *watcher, r
 		minutes, err := strconv.Atoi(r.FormValue("minutes"))
 		switch op := r.FormValue("op"); {
 		case op == "resume":
-			w.resume()
+			w.resume(r.Context())
 		case op == "pause" && r.FormValue("minutes") == "":
-			w.pause(0)
+			w.pause(r.Context(), 0)
 		case op == "pause" && err == nil && minutes > 0 && minutes <= 24*60:
-			w.pause(time.Duration(minutes) * time.Minute)
+			w.pause(r.Context(), time.Duration(minutes)*time.Minute)
 		default:
 			http.Error(rw, "bad request", http.StatusBadRequest)
 			return

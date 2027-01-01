@@ -96,27 +96,29 @@ func (t *telegram) post(ctx context.Context, method, contentType string, body io
 
 // pauser is the motion detection, as the bot's commands see it.
 type pauser interface {
-	pause(time.Duration)
-	resume()
+	pause(context.Context, time.Duration)
+	resume(context.Context)
 	pauseText() string
 }
 
-// pauseButtons go under the answer to a command.
+// pauseButtons go under every message about pausing.
 var pauseButtons = [][]button{{
 	{Text: "Pause 1 h", Data: "pause:60"}, {Text: "Pause", Data: "pause:0"}, {Text: "Resume", Data: "resume"},
 }}
 
 // control carries out a command or a press of a pause button. ok is false
-// when it is neither.
-func control(p pauser, cmd string) (ok bool) {
+// when it is neither. A pause or a resume says so in the chat itself; status
+// is answered here.
+func (t *telegram) control(ctx context.Context, p pauser, cmd string) (ok bool) {
 	switch cmd {
 	case "/pause", "pause:0":
-		p.pause(0)
+		p.pause(ctx, 0)
 	case "/pause1h", "pause:60":
-		p.pause(time.Hour)
+		p.pause(ctx, time.Hour)
 	case "/resume", "resume":
-		p.resume()
+		p.resume(ctx)
 	case "/status", "/start":
+		t.sendText(ctx, p.pauseText(), pauseButtons, true)
 	default:
 		return false
 	}
@@ -125,8 +127,8 @@ func control(p pauser, cmd string) (ok bool) {
 
 // listen waits for presses of buttons and for commands. "Keep recording"
 // calls keep with the clip's name, which is nil without recording. /pause,
-// /pause1h, /resume and /status, and the buttons under their answer, turn the
-// motion detection off and on. It asks Telegram by long polling, an outgoing
+// /pause1h, /resume and /status, and the buttons under the bot's messages
+// about it, turn the motion detection off and on. It asks Telegram by long polling, an outgoing
 // request, so nothing has to be reachable from the internet. Anything from a
 // chat but ours is refused.
 func (t *telegram) listen(ctx context.Context, keep func(clip string) error, det pauser) {
@@ -184,9 +186,7 @@ func (t *telegram) listen(ctx context.Context, keep func(clip string) error, det
 			if m := u.Message; m != nil && strconv.FormatInt(m.Chat.ID, 10) == t.chat {
 				// "/pause@name_of_the_bot" in a group.
 				cmd, _, _ := strings.Cut(strings.TrimSpace(m.Text), "@")
-				if control(det, cmd) {
-					t.sendText(ctx, det.pauseText(), pauseButtons, false)
-				}
+				t.control(ctx, det, cmd)
 			}
 			p := u.Press
 			if p == nil {
@@ -196,12 +196,8 @@ func (t *telegram) listen(ctx context.Context, keep func(clip string) error, det
 			name, isKeep := strings.CutPrefix(p.Data, "keep:")
 			switch {
 			case strconv.FormatInt(p.Message.Chat.ID, 10) != t.chat:
-			case control(det, p.Data):
+			case t.control(ctx, det, p.Data):
 				answer = det.pauseText()
-				// Say it in the message the buttons are under.
-				t.call(ctx, "editMessageText", map[string]any{
-					"chat_id": t.chat, "message_id": p.Message.ID, "text": answer, "reply_markup": keyboard{pauseButtons},
-				}, nil)
 			case !isKeep:
 				answer = "Already kept"
 			case keep == nil:
