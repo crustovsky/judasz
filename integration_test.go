@@ -257,6 +257,14 @@ func (f *fakeTelegram) press(chat int, data string) {
 		f.nextID, f.nextID, data, chat, data))
 }
 
+// say queues a message typed into a chat.
+func (f *fakeTelegram) say(chat int, text string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.nextID++
+	f.updates = append(f.updates, fmt.Sprintf(`{"update_id":%d,"message":{"text":%q,"chat":{"id":%d}}}`, f.nextID, text, chat))
+}
+
 // called reports whether a recorded call contains all the given parts.
 func (f *fakeTelegram) called(parts ...string) bool {
 	f.mu.Lock()
@@ -349,7 +357,6 @@ func TestIntegration(t *testing.T) {
 	os.WriteFile(filepath.Join(clipDir, "keep", oldKept), []byte("old"), 0o644)
 	os.WriteFile(filepath.Join(clipDir, "notes.txt"), []byte("not a clip"), 0o644)
 	go rec.cleanup(ctx)
-	go tg.listen(ctx, rec.keep)
 
 	m := newMover(cam.ptz, cam.toPreset, cam.zoomTo)
 	go m.run(ctx)
@@ -367,6 +374,7 @@ func TestIntegration(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		go tg.listen(ctx, rec.keep, w)
 		defer resp.Body.Close()
 		body, _ := io.ReadAll(resp.Body)
 		return resp.StatusCode, body
@@ -793,6 +801,68 @@ func TestIntegration(t *testing.T) {
 		zoom("0")
 	})
 
+	t.Run("pausing the motion detection", func(t *testing.T) {
+		detect := func(v url.Values) int {
+			resp, err := http.PostForm(site.URL+"/api/detect", v)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body.Close()
+			return resp.StatusCode
+		}
+		paused := func() string {
+			_, body := get("/api/state")
+			var st struct{ Paused *struct{ Until int64 } }
+			json.Unmarshal(body, &st)
+			if st.Paused == nil {
+				return "on"
+			}
+			if st.Paused.Until == 0 {
+				return "paused"
+			}
+			return "paused for " + time.Until(time.Unix(st.Paused.Until, 0)).Round(time.Minute).String()
+		}
+		if a, b, c := detect(url.Values{"op": {"pause"}, "minutes": {"0"}}), detect(url.Values{"op": {"pause"}, "minutes": {"x"}}), detect(url.Values{"op": {"x"}}); a != 400 || b != 400 || c != 400 || paused() != "on" {
+			t.Fatalf("bad requests = %d, %d, %d, %s", a, b, c, paused())
+		}
+		if code := detect(url.Values{"op": {"pause"}, "minutes": {"60"}}); code != 204 || paused() != "paused for 1h0m0s" {
+			t.Fatalf("pause for an hour = %d, %s", code, paused())
+		}
+		// Motion while paused: no event, no clip, no alert.
+		fake.set(func() { fake.motion = true })
+		time.Sleep(7 * time.Second)
+		fake.set(func() { fake.motion = false })
+		if tgFake.called("sendPhoto") || readState().Recording.Name != "" {
+			t.Fatalf("alert or clip while paused: %q", tgFake.calls)
+		}
+		if code := detect(url.Values{"op": {"resume"}}); code != 204 || paused() != "on" {
+			t.Fatalf("resume = %d, %s", code, paused())
+		}
+
+		// The same from Telegram: commands, then the buttons under the answer.
+		tgFake.say(666, "/pause")
+		tgFake.say(42, "/pause")
+		eventually(t, "answer to /pause", func() bool {
+			return tgFake.called("sendMessage chat=42 text=Motion detection is paused until you resume it", `"callback_data":"pause:60"`, `"callback_data":"resume"`)
+		})
+		if paused() != "paused" {
+			t.Fatalf("after /pause: %s", paused())
+		}
+		tgFake.say(42, "/pause1h@judasz_bot")
+		eventually(t, "answer to /pause1h", func() bool {
+			return tgFake.called("sendMessage chat=42 text=Motion detection is paused until ", ":") && paused() == "paused for 1h0m0s"
+		})
+		tgFake.press(666, "resume")
+		tgFake.press(42, "resume")
+		eventually(t, "resume button", func() bool { return tgFake.called("editMessageText chat=42 text=Motion detection is on") })
+		if paused() != "on" || !tgFake.called("answerCallbackQuery", "Not allowedpress") {
+			t.Fatalf("after Resume: %s, %q", paused(), tgFake.calls)
+		}
+		tgFake.say(42, "hello")
+		tgFake.say(42, "/status")
+		eventually(t, "answer to /status", func() bool { return tgFake.called("sendMessage chat=42 text=Motion detection is on") })
+	})
+
 	t.Run("motion alert and recording", func(t *testing.T) {
 		fake.set(func() { fake.motion = true })
 		defer fake.set(func() { fake.motion = false })
@@ -809,17 +879,17 @@ func TestIntegration(t *testing.T) {
 
 		// A press from another chat is refused, ours keeps the clip.
 		tgFake.press(666, "keep:"+name)
-		eventually(t, "refusal", func() bool { return tgFake.called("answerCallbackQuery", "Not allowedpress1") })
+		eventually(t, "refusal", func() bool { return tgFake.called("answerCallbackQuery", "Not allowedpress") })
 		if findClip(name).Kept {
 			t.Fatal("a stranger kept the clip")
 		}
 		tgFake.press(42, "keep:"+name)
-		eventually(t, "kept", func() bool { return tgFake.called("answerCallbackQuery", "Keptpress2") })
+		eventually(t, "kept", func() bool { return tgFake.called("answerCallbackQuery", "Keptpress") })
 		if !tgFake.called("editMessageReplyMarkup chat=42", `{"callback_data":"kept","text":"Kept"}`) || !findClip(name).Kept {
 			t.Errorf("not shown as kept: %q", tgFake.calls)
 		}
 		tgFake.press(42, "keep:../../etc/passwd")
-		eventually(t, "bad name refused", func() bool { return tgFake.called("answerCallbackQuery", "Not kept: no such clippress3") })
+		eventually(t, "bad name refused", func() bool { return tgFake.called("answerCallbackQuery", "Not kept: no such clippress") })
 
 		// The event ends ten seconds after the motion does, and so does the clip.
 		fake.set(func() { fake.motion = false })

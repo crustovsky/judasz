@@ -272,6 +272,7 @@ async function refresh() {
 	if (!state) return;
 	$('quality').hidden = !state.sub;
 	showRecordings(state);
+	showDetection(state.paused);
 	showPresets(state.presets || []);
 	showZoom();
 
@@ -297,6 +298,26 @@ async function refresh() {
 		return li;
 	}));
 }
+
+// Motion detection can be paused, for an hour or until resumed. No events,
+// clips or alerts meanwhile.
+function showDetection(paused) {
+	const until = paused && paused.until && new Date(paused.until * 1000);
+	$('detectstate').textContent = !paused ? '' : until ?
+		'Paused until ' + until.toLocaleTimeString([], {hour: '2-digit', minute: '2-digit'}) + ': no alerts, no clips' :
+		'Paused: no alerts, no clips';
+	$('detect').classList.toggle('paused', !!paused);
+	$('pause1h').hidden = $('pause').hidden = !!paused;
+	$('resume').hidden = !paused;
+}
+const detect = fields => fetch('api/detect', {method: 'POST', body: new URLSearchParams(fields)}).then(async res => {
+	if (!res.ok) flash((await res.text()).trim() || 'Request failed');
+	refresh();
+}, () => flash('Judasz is not answering'));
+$('pause1h').onclick = () => detect({op: 'pause', minutes: 60});
+$('pause').onclick = () => detect({op: 'pause'});
+$('resume').onclick = () => detect({op: 'resume'});
+
 // The viewer shows a snapshot or plays a clip.
 function view(kind, src) {
 	for (const el of $('viewer').querySelectorAll('img, video')) {
