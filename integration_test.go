@@ -907,17 +907,17 @@ func TestIntegration(t *testing.T) {
 	})
 
 	t.Run("telegram errors hide the token", func(t *testing.T) {
-		if err := tg.sendText(ctx, "hello", nil); err != nil {
+		if err := tg.sendText(ctx, "hello", nil, false); err != nil {
 			t.Error(err)
 		}
 		gone := &telegram{"http://127.0.0.1:1/bot" + testToken, "42", http.DefaultClient}
-		err := gone.sendPhoto(ctx, "x", fake.still, nil)
+		err := gone.sendPhoto(ctx, "x", fake.still, nil, false)
 		if err == nil {
 			t.Fatal("no error")
 		}
 		noSecrets(t, "telegram error", err.Error())
 		wrong := &telegram{tgSrv.URL + "/botwrong", "42", http.DefaultClient}
-		if err := wrong.sendText(ctx, "x", nil); err == nil || !strings.Contains(err.Error(), "Unauthorized") {
+		if err := wrong.sendText(ctx, "x", nil, true); err == nil || !strings.Contains(err.Error(), "Unauthorized") {
 			t.Errorf("rejected message was not an error: %v", err)
 		}
 	})

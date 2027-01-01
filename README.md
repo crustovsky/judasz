@@ -6,11 +6,12 @@ Judasz is Polish for a door peephole. It is a small web app for one Reolink pan/
 - pan, tilt and zoom with press-and-hold buttons, plus a zoom slider
 - saved camera positions with names
 - motion alerts on Telegram with a snapshot and buttons: Live, Clip, Keep recording
+- optionally, Claude looks at the snapshot first, and an alert for sunlight or a shadow arrives without a sound
 - one video clip per motion event, as plain MP4 files in a folder, deleted after a few days unless kept
 - manual recording, a list of clips and a player
 - works on a phone and a desktop, installable as an app (PWA)
 
-It is one Go program in one container. No cloud account, no database, no ports opened to the internet. The only outside service is Telegram, and it is optional: it gets the alert text and a snapshot, never video.
+It is one Go program in one container. No cloud account, no database, no ports opened to the internet. The outside services are Telegram and, for the AI check, Anthropic's API. Both are optional and get a snapshot, never video.
 
 ## Status
 
@@ -33,6 +34,7 @@ It never listens on your LAN or the internet, and it does not use Tailscale Funn
   - they are on the same LAN, or
   - a [subnet router](https://tailscale.com/kb/1019/subnets) at the camera shares the camera's LAN with the tailnet. The route must be approved in the Tailscale admin console, and the Docker machine must run `tailscale set --accept-routes`. The camera's LAN range must differ from the Docker machine's own.
 - For alerts: a Telegram bot (from [@BotFather](https://t.me/BotFather)) and the id of your chat with it. Do not share the bot with another program.
+- For the AI check: a Claude API key in `ANTHROPIC_API_KEY`. Each motion event then sends one shrunk snapshot to Anthropic's API, and again every 20 seconds while an event that was judged as nothing goes on. If the check fails, the alert is sent as usual.
 
 ## Install
 

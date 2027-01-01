@@ -2,7 +2,7 @@
 
 Judasz is Polish for a door peephole. Use `judasz` for the repo, binary, image, container and tailnet hostname.
 
-Web app for one Reolink E1 Zoom: live video, pan/tilt/zoom, Telegram motion alerts with a snapshot, and a clip of every motion event. Replaces the Reolink app. Used from a phone and a desktop.
+Web app for one Reolink E1 Zoom: live video, pan/tilt/zoom, Telegram motion alerts with a snapshot, an optional AI check of that snapshot, and a clip of every motion event. Replaces the Reolink app. Used from a phone and a desktop.
 
 Status: runs against the real camera. Some things are still unconfirmed, see the list at the end.
 
@@ -49,6 +49,7 @@ Changes reach `main` only through a pull request whose `test` run has passed; di
 | `motion.go` | polling, motion events, alerts, snapshots |
 | `record.go` | clips: recording, keeping, cleanup |
 | `telegram.go` | sending alerts, receiving button presses |
+| `judge.go` | the AI check: asks Claude whether a snapshot is worth an alert |
 | `go2rtc.go` | the go2rtc child and the `/live/` proxy |
 | `discover.go` | finding the camera without its address |
 | `web.go`, `static/` | HTTP handlers and the page |
@@ -82,8 +83,8 @@ Docker host -> container (this app) -> tailnet -> phone, desktop
 ## Hard rules
 
 - Tailnet only. Never publish a port, listen on `0.0.0.0`, use Tailscale Funnel, or use Reolink's UID/P2P service. go2rtc listens on `127.0.0.1` inside the container only.
-- The only outside service is Telegram, which receives alert text and snapshots. Never send video: alerts link to the clip on the tailnet. Button presses are fetched by long polling, an outgoing request. No webhook.
-- The camera password and bot token must never reach the browser, logs, `ps`, the image or git. A `STREAM_URL` and Telegram URLs contain them, and so do stream URLs with the session token, so never log a raw URL or an unfiltered HTTP error. Two layers enforce this: `scrub` strips the URL from `net/http` errors, and all log output, including go2rtc's, passes through a redactor. go2rtc prints the full stream URL at debug level, so its output must never bypass the log.
+- The outside services are Telegram, which receives alert text and snapshots, and Anthropic's API, which receives a shrunk snapshot when `ANTHROPIC_API_KEY` is set. Nothing else, and never video: alerts link to the clip on the tailnet. Button presses are fetched by long polling, an outgoing request. No webhook.
+- The camera password, bot token and API key must never reach the browser, logs, `ps`, the image or git. A `STREAM_URL` and Telegram URLs contain them, and so do stream URLs with the session token, so never log a raw URL or an unfiltered HTTP error. Two layers enforce this: `scrub` strips the URL from `net/http` errors, and all log output, including go2rtc's, passes through a redactor. go2rtc prints the full stream URL at debug level, so its output must never bypass the log.
 - The camera must never be left moving. See PTZ.
 - State-changing requests are POST and reject cross-origin calls (`http.CrossOriginProtection`). Request bodies are capped, and the page forbids being shown in a frame.
 - Requests to the camera never follow redirects, which would carry the login elsewhere.
@@ -99,6 +100,8 @@ All in `.env`, which Compose loads. Commit only `.env.example`, with placeholder
 | `STREAM_URL` | Optional. A stream URL given to go2rtc as is, password URL-encoded. Replaces both default streams (HD and SD) |
 | `PAGE_URL` | Optional. Link included in alerts. Default: the app's own tailnet address |
 | `TG_TOKEN`, `TG_CHAT` | Optional. Telegram bot and chat. Without them snapshots only appear on the page |
+| `ANTHROPIC_API_KEY` | Optional. Turns on the AI check of motion snapshots |
+| `AI_MODEL` | Optional. Model for the AI check, default `claude-haiku-5-5` |
 | `TZ` | Time zone for the time in alerts and in clip names |
 | `RECORD_DIR` | Optional. Host folder for clips, default `./recordings`. Compose mounts it at `/recordings` and tells the app that path. Outside Docker it is the folder itself, and without it recording is off |
 | `RECORD_DAYS` | Optional. Clips that are not kept are deleted after this many days. Default 7 |
@@ -187,6 +190,14 @@ All of this was checked against go2rtc 1.11.0. Check again when changing the ver
 - The alert is a photo with the time and `PAGE_URL` as text, so it is a link. If the snapshot or photo fails, send text only.
 - Buttons under the alert: Live (the page), Clip (the recording), Keep recording.
 
+**AI check**
+- The camera's motion detection fires on sunlight through a gap, shadows and the like. With an API key, the alert's snapshot, shrunk to about 1280 wide, goes to Claude with a fixed question: is this worth an alert (a person, an animal, fire, damage, anything out of place), and why in one sentence.
+- Worth it: the usual alert, with the reason in the text. Not worth it: the same message with "Probably nothing" and the reason, sent silently (`disable_notification`), so nothing is lost and a wrong call can be seen afterwards. The clip is recorded either way.
+- A dismissed event does not count towards the 120 s between alerts. While its motion lasts, the judge looks again every 20 s, and the first look that finds something sends a normal alert. Otherwise a person walking in during a sunlight event would go unnoticed.
+- Any failure (network, HTTP error, refusal, an answer that is not the JSON asked for) means alert as usual. The prompt tells the model to alert when unsure.
+- One request with `net/http`, no SDK: `POST /v1/messages` with `output_config.format` (a JSON schema with `reason` and `notify`) and `effort: low`. Thinking is on by default on the model, so the answer is the last `text` block.
+- The polling loop waits for the answer, up to 30 s.
+
 **Recording**
 - One clip per event, copied from go2rtc's `stream.mp4` into a file: main stream, H.264 with AAC, no transcoding. Named by its start time, `2006-01-02_15-04-05.mp4`. The name is the clip's identity everywhere.
 - If the clip ends before the event does, as when the stream drops, the rest of the event is recorded as another clip. Retried at most every 10 s.
@@ -229,6 +240,7 @@ Update this list as each one is confirmed:
 - [x] `GetMdState` and `Snap`
 - [ ] The camera accepts concurrent requests (a snapshot during a PTZ command)
 - [x] Telegram photo delivery and the Live, Clip and Keep buttons with the real Telegram
+- [ ] The AI check against the real API: request accepted, verdicts sensible on real snapshots, cost per day
 - [ ] Recording from the real camera: clip plays, with sound, on the phone and the desktop (a clip is written and ffprobe reads it)
 - [ ] How much load a recording puts on the router at the camera. Clips are about 0.5 MB per second
 - [ ] Playback on the phone. iPhones need iOS 17.1 or later for MSE

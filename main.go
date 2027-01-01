@@ -51,7 +51,7 @@ func (r redactor) Write(p []byte) (int, error) {
 func main() {
 	env := os.Getenv
 	log.SetFlags(0) // `docker compose logs -t` adds the time
-	secrets := []string{env("CAM_PASS"), env("TG_TOKEN")}
+	secrets := []string{env("CAM_PASS"), env("TG_TOKEN"), env("ANTHROPIC_API_KEY")}
 	// A STREAM_URL may carry another password: hide it as written and decoded.
 	if raw := env("STREAM_URL"); raw != "" {
 		if _, rest, ok := strings.Cut(raw, "://"); ok {
@@ -270,6 +270,11 @@ func run(env func(string) string) error {
 		}
 	} else {
 		log.Print("TG_TOKEN or TG_CHAT not set: no Telegram alerts")
+	}
+	if key := env("ANTHROPIC_API_KEY"); key != "" {
+		j := newJudge(key, env("AI_MODEL"))
+		w.look = j.look
+		log.Printf("motion snapshots are checked by %s before an alert makes a sound", j.model)
 	}
 	moverDone := make(chan struct{})
 	go func() { m.run(ctx); close(moverDone) }()
